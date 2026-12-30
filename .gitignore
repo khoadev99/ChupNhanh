@@ -1,0 +1,5 @@
+/target
+*.old
+*.new
+*.tmp
+/ChupNhanh.exe

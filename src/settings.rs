@@ -1,0 +1,628 @@
+//! Cấu hình người dùng: màu, kiểu, phím tắt. Lưu dạng "khoá=giá trị" mỗi dòng.
+
+pub type Rgb = (u8, u8, u8);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tool {
+    Move,
+    Pen,
+    Line,
+    Arrow,
+    Rectangle,
+    Ellipse,
+    Marker,
+    Text,
+    Number,
+    Pixelate,
+}
+
+pub const TOOL_COUNT: usize = 10;
+
+impl Tool {
+    pub const ALL: [Tool; TOOL_COUNT] = [
+        Tool::Move,
+        Tool::Pen,
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Rectangle,
+        Tool::Ellipse,
+        Tool::Marker,
+        Tool::Text,
+        Tool::Number,
+        Tool::Pixelate,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn name(self) -> &'static str {
+        [
+            "Di chuyển",
+            "Bút vẽ",
+            "Đường thẳng",
+            "Mũi tên",
+            "Chữ nhật",
+            "Ellipse",
+            "Bút đánh dấu",
+            "Chữ",
+            "Đánh số",
+            "Làm mờ",
+        ][self.index()]
+    }
+
+    /// Các kiểu chọn được cho công cụ; rỗng nghĩa là chỉ có một kiểu.
+    pub fn styles(self) -> &'static [&'static str] {
+        match self {
+            Tool::Line => &["Liền", "Nét đứt"],
+            Tool::Arrow => &["Thon", "Đều", "Hai đầu"],
+            Tool::Rectangle => &["Viền", "Bo góc", "Tô đặc"],
+            Tool::Ellipse => &["Viền", "Tô đặc"],
+            Tool::Marker => &["Nhạt", "Vừa", "Đậm"],
+            Tool::Text => &["Không nền", "Có nền"],
+            Tool::Number => &["Tròn", "Vuông"],
+            Tool::Pixelate => &["Pixel", "Che đặc"],
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    Copy,
+    Save,
+    Undo,
+    Redo,
+    Tool(Tool),
+}
+
+pub const COMMAND_COUNT: usize = 4 + TOOL_COUNT;
+
+impl Command {
+    pub fn all() -> [Command; COMMAND_COUNT] {
+        let mut list = [Command::Copy; COMMAND_COUNT];
+        list[1] = Command::Save;
+        list[2] = Command::Undo;
+        list[3] = Command::Redo;
+        for (i, tool) in Tool::ALL.into_iter().enumerate() {
+            list[4 + i] = Command::Tool(tool);
+        }
+        list
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Command::Copy => 0,
+            Command::Save => 1,
+            Command::Undo => 2,
+            Command::Redo => 3,
+            Command::Tool(t) => 4 + t.index(),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Command::Copy => "Sao chép",
+            Command::Save => "Lưu file",
+            Command::Undo => "Hoàn tác",
+            Command::Redo => "Làm lại",
+            Command::Tool(t) => t.name(),
+        }
+    }
+}
+
+pub const CONTROL: u8 = 1;
+pub const SHIFT: u8 = 2;
+pub const ALT: u8 = 4;
+pub const WINDOWS: u8 = 8;
+
+pub const VK_BACKSPACE: u16 = 0x08;
+pub const VK_ENTER: u16 = 0x0D;
+pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_PRINT_SCREEN: u16 = 0x2C;
+pub const VK_DELETE: u16 = 0x2E;
+
+/// Tổ hợp phím theo mã phím ảo của Windows; `key == 0` là chưa gán.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hotkey {
+    pub modifiers: u8,
+    pub key: u16,
+}
+
+impl Hotkey {
+    pub const NONE: Hotkey = Hotkey { modifiers: 0, key: 0 };
+    pub const WIN_SHIFT_S: Hotkey = Hotkey::new(WINDOWS | SHIFT, 'S' as u16);
+
+    pub const fn new(modifiers: u8, key: u16) -> Self {
+        Hotkey { modifiers, key }
+    }
+
+    pub fn is_set(self) -> bool {
+        self.key != 0
+    }
+
+    pub fn label(self) -> String {
+        if !self.is_set() {
+            return "Chưa gán".into();
+        }
+        let mut parts: Vec<String> = [(WINDOWS, "Win"), (CONTROL, "Ctrl"), (ALT, "Alt"), (SHIFT, "Shift")]
+            .iter()
+            .filter(|(bit, _)| self.modifiers & bit != 0)
+            .map(|(_, name)| name.to_string())
+            .collect();
+        parts.push(key_name(self.key));
+        parts.join("+")
+    }
+
+    /// Phím tắt toàn hệ thống không được "cướp" phím gõ bình thường.
+    pub fn allowed_globally(self) -> bool {
+        self.modifiers & (CONTROL | ALT | WINDOWS) != 0
+            || self.key == VK_PRINT_SCREEN
+            || self.key == 0x13 // Pause
+            || (0x70..=0x87).contains(&self.key)
+    }
+
+    /// Phím bảo mật cấp nhân Windows (Win+L, Ctrl+Alt+Del) không thể/không nên ghi đè.
+    pub fn is_system_locked(self) -> bool {
+        self == Hotkey::new(WINDOWS, 'L' as u16)
+            || self == Hotkey::new(CONTROL | ALT, VK_DELETE)
+    }
+
+    /// Enter, Esc, Backspace, Delete và phím mũi tên đã có việc cố định.
+    pub fn is_reserved_in_capture(self) -> bool {
+        matches!(self.key, VK_ENTER | VK_ESCAPE | VK_BACKSPACE | VK_DELETE | 0x25..=0x28)
+            || self == Hotkey::new(CONTROL, 'V' as u16)
+    }
+}
+
+pub fn is_modifier_key(key: u16) -> bool {
+    matches!(key, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+fn key_name(key: u16) -> String {
+    match key {
+        0x30..=0x39 | 0x41..=0x5A => (key as u8 as char).to_string(),
+        0x70..=0x87 => format!("F{}", key - 0x6F),
+        0x60..=0x69 => format!("Num {}", key - 0x60),
+        VK_PRINT_SCREEN => "PrtSc".into(),
+        VK_ENTER => "Enter".into(),
+        VK_ESCAPE => "Esc".into(),
+        VK_DELETE => "Delete".into(),
+        0x09 => "Tab".into(),
+        0x13 => "Pause".into(),
+        0x20 => "Space".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x2D => "Insert".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        _ => format!("Phím {key:#04X}"),
+    }
+}
+
+pub const FONTS: [(&str, &str); 4] = [
+    ("Segoe UI", "segoeuib.ttf"),
+    ("Arial", "arialbd.ttf"),
+    ("Tahoma", "tahomabd.ttf"),
+    ("Consolas", "consolab.ttf"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Theme::System => system_dark,
+            Theme::Light => false,
+            Theme::Dark => true,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "system" => Some(Theme::System),
+            "light" => Some(Theme::Light),
+            "dark" => Some(Theme::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::System => "Theo hệ thống",
+            Theme::Light => "Sáng",
+            Theme::Dark => "Tối",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolSetting {
+    pub color: Rgb,
+    /// 0 mảnh, 1 vừa, 2 đậm.
+    pub width: usize,
+    pub style: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub palette: [Rgb; 8],
+    pub tools: [ToolSetting; TOOL_COUNT],
+    /// Tắt thì mọi công cụ dùng chung một màu và một độ dày.
+    pub separate_tool_colors: bool,
+    pub common_color: Rgb,
+    pub common_width: usize,
+    pub line_widths: [u32; 3],
+    pub text_sizes: [u32; 3],
+    pub font: usize,
+    pub accent: Rgb,
+    pub theme: Theme,
+    /// Phần trăm làm tối nền.
+    pub dim: u32,
+    pub default_tool: Tool,
+    pub capture_hotkeys: [Hotkey; 2],
+    pub bindings: [Hotkey; COMMAND_COUNT],
+    /// Rỗng: hỏi nơi lưu mỗi lần.
+    pub save_folder: String,
+    pub save_on_copy: bool,
+    pub auto_copy: bool,
+    pub update_repo: String,
+}
+
+pub const DEFAULT_MAGENTA: Rgb = (217, 22, 152); // #D91698
+
+pub const ACCENT_PRESETS: [(&str, Rgb); 5] = [
+    ("Magenta", DEFAULT_MAGENTA),
+    ("Tím", (139, 92, 246)),
+    ("Xanh dương", (30, 136, 229)),
+    ("Xanh lá", (16, 185, 129)),
+    ("Cam", (249, 115, 22)),
+];
+
+pub const DEFAULT_PALETTE: [Rgb; 8] = [
+    DEFAULT_MAGENTA,   // 0: Magenta
+    (229, 57, 53),     // 1: Đỏ
+    (251, 140, 0),     // 2: Cam
+    (253, 216, 53),    // 3: Vàng
+    (67, 160, 71),     // 4: Xanh lá
+    (30, 136, 229),    // 5: Xanh dương
+    (33, 33, 33),      // 6: Đen
+    (255, 255, 255),   // 7: Trắng
+];
+
+impl Default for Settings {
+    fn default() -> Self {
+        let mut tools = [ToolSetting { color: DEFAULT_PALETTE[0], width: 1, style: 0 }; TOOL_COUNT];
+        tools[Tool::Marker.index()] = ToolSetting { color: DEFAULT_PALETTE[3], width: 1, style: 1 };
+        tools[Tool::Pixelate.index()].color = DEFAULT_PALETTE[6];
+        let mut bindings = [Hotkey::NONE; COMMAND_COUNT];
+        bindings[Command::Copy.index()] = Hotkey::new(CONTROL, 'C' as u16);
+        bindings[Command::Save.index()] = Hotkey::new(CONTROL, 'S' as u16);
+        bindings[Command::Undo.index()] = Hotkey::new(CONTROL, 'Z' as u16);
+        bindings[Command::Redo.index()] = Hotkey::new(CONTROL, 'Y' as u16);
+        for (tool, key) in Tool::ALL.into_iter().zip("VPLAROMTNB".chars()) {
+            bindings[Command::Tool(tool).index()] = Hotkey::new(0, key as u16);
+        }
+        Settings {
+            palette: DEFAULT_PALETTE,
+            tools,
+            separate_tool_colors: true,
+            common_color: DEFAULT_PALETTE[0],
+            common_width: 1,
+            line_widths: [2, 4, 7],
+            text_sizes: [17, 22, 32],
+            font: 0,
+            accent: DEFAULT_MAGENTA,
+            theme: Theme::System,
+            dim: 50,
+            default_tool: Tool::Arrow,
+            capture_hotkeys: [Hotkey::WIN_SHIFT_S, Hotkey::new(0, VK_PRINT_SCREEN)],
+            bindings,
+            save_folder: String::new(),
+            save_on_copy: false,
+            auto_copy: true,
+            update_repo: crate::update::DEFAULT_UPDATE_REPO.to_string(),
+        }
+    }
+}
+
+fn hex(c: Rgb) -> String {
+    format!("{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+}
+
+fn parse_hex(s: &str) -> Option<Rgb> {
+    if s.len() != 6 || !s.is_ascii() {
+        return None;
+    }
+    let part = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+    Some((part(0)?, part(2)?, part(4)?))
+}
+
+fn parse_hotkey(s: &str) -> Option<Hotkey> {
+    let (modifiers, key) = s.split_once(':')?;
+    Some(Hotkey::new(modifiers.parse().ok()?, key.parse().ok()?))
+}
+
+impl Settings {
+    /// Gán phím cho một lệnh, gỡ phím đó khỏi lệnh khác. Trả về lệnh bị gỡ.
+    pub fn bind(&mut self, command: Command, hotkey: Hotkey) -> Option<Command> {
+        let mut removed = None;
+        if hotkey.is_set() {
+            for other in Command::all() {
+                if other != command && self.bindings[other.index()] == hotkey {
+                    self.bindings[other.index()] = Hotkey::NONE;
+                    removed = Some(other);
+                }
+            }
+        }
+        self.bindings[command.index()] = hotkey;
+        removed
+    }
+
+    pub fn command_for(&self, hotkey: Hotkey) -> Option<Command> {
+        if !hotkey.is_set() {
+            return None;
+        }
+        Command::all().into_iter().find(|c| self.bindings[c.index()] == hotkey)
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        let mut put = |key: String, value: String| {
+            out.push_str(&format!("{key}={value}\n"));
+        };
+        for (i, c) in self.palette.iter().enumerate() {
+            put(format!("palette.{i}"), hex(*c));
+        }
+        for (i, t) in self.tools.iter().enumerate() {
+            put(format!("tool.{i}"), format!("{},{},{}", hex(t.color), t.width, t.style));
+        }
+        put("separate_tool_colors".into(), self.separate_tool_colors.to_string());
+        put("common_color".into(), hex(self.common_color));
+        put("common_width".into(), self.common_width.to_string());
+        for i in 0..3 {
+            put(format!("line_width.{i}"), self.line_widths[i].to_string());
+            put(format!("text_size.{i}"), self.text_sizes[i].to_string());
+        }
+        put("font".into(), self.font.to_string());
+        put("accent".into(), hex(self.accent));
+        put("theme".into(), self.theme.as_str().to_string());
+        put("dim".into(), self.dim.to_string());
+        put("default_tool".into(), self.default_tool.index().to_string());
+        for (i, h) in self.capture_hotkeys.iter().enumerate() {
+            put(format!("capture.{i}"), format!("{}:{}", h.modifiers, h.key));
+        }
+        for (i, h) in self.bindings.iter().enumerate() {
+            put(format!("binding.{i}"), format!("{}:{}", h.modifiers, h.key));
+        }
+        put("save_folder".into(), self.save_folder.clone());
+        put("save_on_copy".into(), self.save_on_copy.to_string());
+        put("auto_copy".into(), self.auto_copy.to_string());
+        put("update_repo".into(), self.update_repo.clone());
+        out
+    }
+
+    /// Dòng lạ hoặc giá trị hỏng được bỏ qua, giữ mặc định.
+    pub fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
+        for line in text.trim_start_matches('\u{FEFF}').lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let (name, index) = match key.split_once('.') {
+                Some((name, i)) => (name, i.parse::<usize>().unwrap_or(usize::MAX)),
+                None => (key, 0),
+            };
+            let number = value.parse::<u32>().ok();
+            match name {
+                "palette" => {
+                    if let (Some(slot), Some(c)) = (s.palette.get_mut(index), parse_hex(value)) {
+                        *slot = c;
+                    }
+                }
+                "tool" => {
+                    let mut parts = value.split(',');
+                    let color = parts.next().and_then(parse_hex);
+                    let width = parts.next().and_then(|v| v.parse::<usize>().ok());
+                    let style = parts.next().and_then(|v| v.parse::<usize>().ok());
+                    if let (Some(tool), Some(color), Some(width), Some(style)) =
+                        (Tool::ALL.get(index), color, width, style)
+                    {
+                        let styles = tool.styles().len().max(1);
+                        s.tools[index] = ToolSetting { color, width: width.min(2), style: style.min(styles - 1) };
+                    }
+                }
+                "separate_tool_colors" => s.separate_tool_colors = value == "true",
+                "common_color" => s.common_color = parse_hex(value).unwrap_or(s.common_color),
+                "common_width" => s.common_width = number.map_or(s.common_width, |n| n.min(2) as usize),
+                "line_width" => {
+                    if let (Some(slot), Some(n)) = (s.line_widths.get_mut(index), number) {
+                        *slot = n.clamp(1, 30);
+                    }
+                }
+                "text_size" => {
+                    if let (Some(slot), Some(n)) = (s.text_sizes.get_mut(index), number) {
+                        *slot = n.clamp(8, 96);
+                    }
+                }
+                "font" => s.font = number.map_or(s.font, |n| (n as usize).min(FONTS.len() - 1)),
+                "accent" => s.accent = parse_hex(value).unwrap_or(s.accent),
+                "theme" => s.theme = Theme::parse(value).unwrap_or(s.theme),
+                "dim" => s.dim = number.map_or(s.dim, |n| n.min(80)),
+                "default_tool" => {
+                    if let Some(tool) = number.and_then(|n| Tool::ALL.get(n as usize)) {
+                        s.default_tool = *tool;
+                    }
+                }
+                "capture" => {
+                    if let (Some(slot), Some(h)) = (s.capture_hotkeys.get_mut(index), parse_hotkey(value)) {
+                        *slot = h;
+                    }
+                }
+                "binding" => {
+                    if let (Some(slot), Some(h)) = (s.bindings.get_mut(index), parse_hotkey(value)) {
+                        *slot = h;
+                    }
+                }
+                "save_folder" => s.save_folder = value.to_string(),
+                "save_on_copy" => s.save_on_copy = value == "true",
+                "auto_copy" => s.auto_copy = value == "true",
+                "update_repo" => {
+                    if let Some(repo) = crate::update::normalize_repo(value) {
+                        s.update_repo = repo;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let mut s = Settings {
+            separate_tool_colors: false,
+            save_folder: "D:\\Ảnh = chụp".into(),
+            default_tool: Tool::Pen,
+            auto_copy: false,
+            theme: Theme::Dark,
+            ..Settings::default()
+        };
+        s.palette[7] = (1, 2, 3);
+        s.tools[Tool::Arrow.index()].style = 2;
+        s.capture_hotkeys[1] = Hotkey::NONE;
+        assert_eq!(Settings::parse(&s.serialize()), s);
+    }
+
+    #[test]
+    fn defaults_use_magenta_and_system_theme() {
+        let s = Settings::default();
+        assert_eq!(s.accent, DEFAULT_MAGENTA);
+        assert_eq!(s.common_color, DEFAULT_MAGENTA);
+        assert_eq!(s.palette[0], DEFAULT_MAGENTA);
+        assert_eq!(s.tools[Tool::Pen.index()].color, DEFAULT_MAGENTA);
+        assert_eq!(s.tools[Tool::Arrow.index()].color, DEFAULT_MAGENTA);
+        assert_eq!(s.tools[Tool::Rectangle.index()].color, DEFAULT_MAGENTA);
+        assert_eq!(s.tools[Tool::Text.index()].color, DEFAULT_MAGENTA);
+        assert_eq!(s.tools[Tool::Marker.index()].color, DEFAULT_PALETTE[3]);
+        assert_eq!(s.tools[Tool::Pixelate.index()].color, DEFAULT_PALETTE[6]);
+        assert_eq!(s.theme, Theme::System);
+        assert_eq!(s.default_tool, Tool::Arrow);
+        assert!(s.auto_copy);
+        assert!(!Theme::Light.is_dark(true));
+        assert!(Theme::Dark.is_dark(false));
+        assert!(Theme::System.is_dark(true));
+        assert!(!Theme::System.is_dark(false));
+    }
+
+    #[test]
+    fn missing_auto_copy_defaults_to_true() {
+        assert!(Settings::parse("dim=40\n").auto_copy);
+        assert!(!Settings::parse("auto_copy=false\n").auto_copy);
+    }
+
+    #[test]
+    fn theme_round_trip_and_fallback() {
+        for theme in Theme::ALL {
+            let s = Settings { theme, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.serialize()).theme, theme);
+        }
+        assert_eq!(Settings::parse("theme=foo\n").theme, Theme::System);
+    }
+
+    #[test]
+    fn bad_values_keep_defaults() {
+        let s = Settings::parse("palette.99=000000\ntool.3=zz,9,9\ndim=abc\nfont=50\ntheme=invalid\nrác\n");
+        assert_eq!(s.tools, Settings::default().tools);
+        assert_eq!(s.dim, 50);
+        assert_eq!(s.font, FONTS.len() - 1);
+        assert_eq!(s.theme, Theme::System);
+    }
+
+    #[test]
+    fn legacy_7_color_palette_loads_cleanly() {
+        let legacy = (0..7).map(|i| format!("palette.{i}=112233")).collect::<Vec<_>>().join("\n");
+        let s = Settings::parse(&legacy);
+        assert_eq!(s.palette[0], (0x11, 0x22, 0x33));
+        assert_eq!(s.palette[7], DEFAULT_PALETTE[7]);
+    }
+
+    #[test]
+    fn binding_a_used_key_moves_it() {
+        let mut s = Settings::default();
+        let arrow = Command::Tool(Tool::Arrow);
+        let removed = s.bind(Command::Tool(Tool::Line), s.bindings[arrow.index()]);
+        assert_eq!(removed, Some(arrow));
+        assert!(!s.bindings[arrow.index()].is_set());
+    }
+
+    #[test]
+    fn global_hotkeys_must_not_steal_typing() {
+        assert!(!Hotkey::new(0, 'A' as u16).allowed_globally());
+        assert!(!Hotkey::new(SHIFT, 'A' as u16).allowed_globally());
+        assert!(Hotkey::new(CONTROL, 'A' as u16).allowed_globally());
+        assert!(Hotkey::new(0, VK_PRINT_SCREEN).allowed_globally());
+        assert!(Hotkey::WIN_SHIFT_S.allowed_globally());
+        assert_eq!(Hotkey::new(CONTROL | SHIFT, 'X' as u16).label(), "Ctrl+Shift+X");
+        assert_eq!(Hotkey::WIN_SHIFT_S.label(), "Win+Shift+S");
+    }
+
+    #[test]
+    fn default_capture_hotkeys_and_system_locked() {
+        let s = Settings::default();
+        assert_eq!(s.capture_hotkeys, [Hotkey::WIN_SHIFT_S, Hotkey::new(0, VK_PRINT_SCREEN)]);
+        assert!(Hotkey::new(WINDOWS, 'L' as u16).is_system_locked());
+        assert!(Hotkey::new(CONTROL | ALT, VK_DELETE).is_system_locked());
+        assert!(!Hotkey::WIN_SHIFT_S.is_system_locked());
+    }
+
+    #[test]
+    fn update_repo_round_trip_and_fallback() {
+        let mut s = Settings::default();
+        assert_eq!(s.update_repo, crate::update::DEFAULT_UPDATE_REPO);
+        s.update_repo = "other-user/OtherRepo".into();
+        assert_eq!(Settings::parse(&s.serialize()).update_repo, "other-user/OtherRepo");
+        assert_eq!(
+            Settings::parse("update_repo=bad/repo/extra\n").update_repo,
+            crate::update::DEFAULT_UPDATE_REPO
+        );
+        assert_eq!(
+            Settings::parse("update_repo=\n").update_repo,
+            crate::update::DEFAULT_UPDATE_REPO
+        );
+        assert_eq!(
+            Settings::parse("update_repo= /khoadev99/ChupNhanh/ \n").update_repo,
+            "khoadev99/ChupNhanh"
+        );
+    }
+}
