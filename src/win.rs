@@ -8,16 +8,16 @@ use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::FontVec;
-use chupnhanh::editor::{Action, Area, Cursor, Editor, Key, Monitor, Point};
+use chupnhanh::editor::{Action, Area, Cursor, Editor, Key, Monitor, Point, TextKey};
 use chupnhanh::paint::{Fonts, circle, color, color_rgb, fill, fill_area};
 use chupnhanh::panel::{self, CaptureSupport, ColorTarget, Panel, Request, Slot};
 use chupnhanh::render;
 use chupnhanh::settings::*;
-use chupnhanh::settings::VK_ESCAPE;
+use chupnhanh::settings::{VK_DELETE, VK_ESCAPE};
 use chupnhanh::update::{self, CURRENT_VERSION, ReleaseInfo, UpdateState};
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -79,6 +79,7 @@ struct SettingsWindow {
 struct App {
     main: HWND,
     fonts: RefCell<Fonts>,
+    loaded_text_font: Cell<Option<usize>>,
     one_shot: bool,
     taskbar_created: u32,
     tray_icon: Cell<HICON>,
@@ -117,6 +118,7 @@ thread_local! {
     static HOOK_RECORD_WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     /// (vk, modifiers) của phím vừa nuốt để chặn lặp phím và nuốt luôn KEYUP tương ứng.
     static HOOK_SWALLOWED: Cell<(u16, u8)> = const { Cell::new((0, 0)) };
+    static LAST_SELECTION: Cell<Option<Area>> = const { Cell::new(None) };
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -162,13 +164,26 @@ fn load_font(names: &[&str]) -> Option<FontVec> {
 
 // ---------- Cấu hình ----------
 
+/// Chế độ portable: nếu cạnh file exe có `settings.txt` hoặc `portable.txt` thì dùng luôn file tại chỗ.
 fn settings_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let local = dir.join("settings.txt");
+        if local.exists() || dir.join("portable.txt").exists() {
+            return Some(local);
+        }
+    }
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("ChupNhanh").join("settings.txt"))
 }
 
 fn load_settings() {
     if let Some(text) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
-        SETTINGS.with(|s| *s.borrow_mut() = Settings::parse(&text));
+        let (parsed, migrated) = Settings::parse_with_migration(&text);
+        SETTINGS.with(|s| *s.borrow_mut() = parsed);
+        if migrated {
+            let _ = save_settings();
+        }
     }
 }
 
@@ -400,10 +415,10 @@ pub fn run() {
         load_settings();
 
         let instance = GetModuleHandleW(null());
-        register_class(instance, MAIN_CLASS, main_procedure, null_mut(), null_mut());
-        register_class(instance, OVERLAY_CLASS, overlay_procedure, null_mut(), null_mut());
+        register_class(instance, MAIN_CLASS, 0, main_procedure, null_mut(), null_mut());
+        register_class(instance, OVERLAY_CLASS, CS_DBLCLKS, overlay_procedure, null_mut(), null_mut());
         let arrow = LoadCursorW(null_mut(), IDC_ARROW);
-        register_class(instance, SETTINGS_CLASS, settings_procedure, arrow, make_icon(settings().accent));
+        register_class(instance, SETTINGS_CLASS, 0, settings_procedure, arrow, make_icon(settings().accent));
         let main = CreateWindowExW(
             0,
             wide(MAIN_CLASS).as_ptr(),
@@ -426,6 +441,7 @@ pub fn run() {
         let app = App {
             main,
             fonts: RefCell::new(Fonts { regular, bold, text: None }),
+            loaded_text_font: Cell::new(None),
             one_shot,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             tray_icon: Cell::new(null_mut()),
@@ -511,6 +527,7 @@ unsafe fn replace_old_version(capture: bool, updated: bool) -> bool {
 unsafe fn register_class(
     instance: HINSTANCE,
     name: &str,
+    style: u32,
     procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
     cursor: HCURSOR,
     icon: HICON,
@@ -518,6 +535,7 @@ unsafe fn register_class(
     unsafe {
         let name = wide(name);
         let class = WNDCLASSW {
+            style,
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             lpszClassName: name.as_ptr(),
@@ -815,6 +833,79 @@ unsafe fn blit(dc: HDC, frame: &Pixmap) {
     }
 }
 
+struct WindowCollect {
+    left: i32,
+    top: i32,
+    width: f32,
+    height: f32,
+    shell: HWND,
+    desktop: HWND,
+    list: Vec<Area>,
+}
+
+unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+    unsafe {
+        let ctx = &mut *(lparam as *mut WindowCollect);
+        if hwnd == ctx.shell || hwnd == ctx.desktop || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+        let mut cloaked: u32 = 0;
+        let hr_cloak = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        if hr_cloak == 0 && cloaked != 0 {
+            return 1;
+        }
+        let mut rect: RECT = zeroed();
+        let hr_bounds = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        );
+        if hr_bounds != 0 && GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let raw = Area {
+            left: (rect.left - ctx.left) as f32,
+            top: (rect.top - ctx.top) as f32,
+            right: (rect.right - ctx.left) as f32,
+            bottom: (rect.bottom - ctx.top) as f32,
+        };
+        let bounds = Area { left: 0.0, top: 0.0, right: ctx.width, bottom: ctx.height };
+        let clamped = raw.clamped_to(bounds);
+        if clamped.width() >= 40.0 && clamped.height() >= 40.0 {
+            ctx.list.push(clamped);
+        }
+        1
+    }
+}
+
+fn collect_visible_windows(left: i32, top: i32, width: f32, height: f32) -> Vec<Area> {
+    let mut ctx = unsafe {
+        WindowCollect {
+            left,
+            top,
+            width,
+            height,
+            shell: GetShellWindow(),
+            desktop: GetDesktopWindow(),
+            list: Vec::new(),
+        }
+    };
+    unsafe {
+        EnumWindows(Some(collect_window), &mut ctx as *mut _ as LPARAM);
+    }
+    ctx.list
+}
+
 fn start_capture() {
     // Đang chụp rồi thì chỉ đưa cửa sổ phủ lên trước.
     if let Some(overlay) = with_session(|s| s.overlay) {
@@ -831,6 +922,13 @@ fn start_capture() {
             end_session();
             return;
         };
+        let Some(frame) = Pixmap::new(width as u32, height as u32) else {
+            message_box(null_mut(), "Không đủ bộ nhớ để mở màn hình chụp.");
+            return;
+        };
+
+        // Thu thập danh sách cửa sổ TRƯỚC khi tạo overlay để chính overlay không chắn Z-order.
+        let windows = collect_visible_windows(left, top, width as f32, height as f32);
 
         let mut monitors: Vec<Monitor> = Vec::new();
         EnumDisplayMonitors(null_mut(), null(), Some(collect_monitor), &mut monitors as *mut _ as LPARAM);
@@ -861,17 +959,28 @@ fn start_capture() {
             return;
         }
         let settings = settings();
+        // Chỉ đọc file font từ đĩa khi người dùng đổi font trong Cài đặt.
         with_app(|a| {
-            let file = FONTS[settings.font].1;
-            a.fonts.borrow_mut().text = load_font(&[file]);
+            if a.loaded_text_font.get() != Some(settings.font) {
+                let file = FONTS[settings.font].1;
+                a.fonts.borrow_mut().text = load_font(&[file]);
+                a.loaded_text_font.set(Some(settings.font));
+            }
         });
+        let remember = settings.remember_selection;
         let mut editor = Editor::with_settings(width as f32, height as f32, monitors, settings);
+        editor.windows = windows;
         editor.system_dark = system_dark_mode();
+        if remember
+            && let Some(prev) = LAST_SELECTION.get()
+        {
+            editor.set_initial_selection(prev);
+        }
         let session = Session {
             overlay,
             dim: render::dimmed(&background, editor.settings.dim),
             editor,
-            frame: background.clone(),
+            frame,
             background,
             pending_surrogate: None,
         };
@@ -885,6 +994,12 @@ fn start_capture() {
 fn end_session() {
     let session = SESSION.with(|s| s.borrow_mut().take());
     if let Some(session) = session {
+        if let Some(sel) = session.editor.selection
+            && sel.width() >= 10.0
+            && sel.height() >= 10.0
+        {
+            LAST_SELECTION.set(Some(sel));
+        }
         unsafe { DestroyWindow(session.overlay) };
     }
     if with_app(|a| a.one_shot) == Some(true) {
@@ -962,11 +1077,37 @@ fn update_cursor(window: HWND) -> bool {
 /// Trả về false nếu phím này không phải của mình.
 fn key_down(window: HWND, hotkey: Hotkey) -> bool {
     let typing = with_session(|s| s.editor.typing.is_some()) == Some(true);
+    if typing && (hotkey.modifiers & ALT == 0) {
+        let text_key = match hotkey.key {
+            VK_LEFT => Some(TextKey::Left),
+            VK_RIGHT => Some(TextKey::Right),
+            VK_HOME => Some(TextKey::Home),
+            VK_END => Some(TextKey::End),
+            VK_DELETE => Some(TextKey::Delete),
+            _ => None,
+        };
+        if let Some(tk) = text_key {
+            let shift = (hotkey.modifiers & SHIFT) != 0;
+            let ctrl = (hotkey.modifiers & CONTROL) != 0;
+            if let Some(action) = with_session(|s| s.editor.text_key(tk, shift, ctrl)) {
+                perform(window, action);
+            }
+            return true;
+        }
+    }
     let fixed = match (hotkey.modifiers, hotkey.key) {
         (_, VK_ESCAPE) => Some(Key::Escape),
+        (m, VK_ENTER) if m & CONTROL != 0 => Some(Key::CopyNow),
         // Shift+Enter khi đang gõ chữ: để WM_CHAR thêm dòng mới.
         (m, VK_ENTER) if typing && m & SHIFT != 0 => return true,
         (_, VK_ENTER) => Some(Key::Enter),
+        (CONTROL, k) if k == 'A' as u16 => Some(Key::SelectAll),
+        (CONTROL, k) if k == 'V' as u16 => Some(Key::Paste),
+        (0, VK_DELETE) => Some(Key::Delete),
+        (0, VK_BACK) if !typing => {
+            let has_sel = with_session(|s| s.editor.selected_annotation.is_some()) == Some(true);
+            if has_sel { Some(Key::Delete) } else { None }
+        }
         (SHIFT, VK_LEFT) | (SHIFT, VK_RIGHT) | (SHIFT, VK_UP) | (SHIFT, VK_DOWN) => {
             let (dx, dy) = match hotkey.key {
                 VK_LEFT => (-10.0, 0.0),
@@ -983,7 +1124,6 @@ fn key_down(window: HWND, hotkey: Hotkey) -> bool {
         (0, VK_RIGHT) => Some(Key::Right),
         (0, VK_UP) => Some(Key::Up),
         (0, VK_DOWN) => Some(Key::Down),
-        (CONTROL, k) if k == 'V' as u16 => Some(Key::Paste),
         _ => None,
     };
     let action = if let Some(key) = fixed {
@@ -1043,6 +1183,7 @@ unsafe extern "system" fn overlay_procedure(window: HWND, message: u32, wparam: 
                 SetCapture(window);
                 with_session(|s| s.editor.mouse_down(point_from(lparam)))
             }
+            WM_LBUTTONDBLCLK => with_session(|s| s.editor.double_click(point_from(lparam))),
             WM_MOUSEMOVE => {
                 let shift = pressed(VK_SHIFT);
                 with_session(|s| s.editor.mouse_move(point_from(lparam), shift))
@@ -1051,6 +1192,10 @@ unsafe extern "system" fn overlay_procedure(window: HWND, message: u32, wparam: 
                 let action = with_session(|s| s.editor.mouse_up());
                 ReleaseCapture();
                 action
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as u16 as i16) as i32;
+                with_session(|s| s.editor.wheel(delta))
             }
             WM_RBUTTONUP => with_session(|s| s.editor.right_click()),
             WM_CAPTURECHANGED => with_session(|s| {
@@ -1170,11 +1315,7 @@ fn perform(window: HWND, action: Action) {
         }
         Action::Paste => {
             if let Some(text) = unsafe { clipboard_text(window) } {
-                with_session(|s| {
-                    for c in text.chars().filter(|c| *c != '\r') {
-                        s.editor.character(c);
-                    }
-                });
+                with_session(|s| s.editor.paste_text(&text));
                 redraw(window);
             }
         }
@@ -1774,7 +1915,10 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 TrackMouseEvent(&mut track);
             }
             MESSAGE_MOUSE_LEFT => {
-                with_preferences(|p| p.panel.hover = None);
+                with_preferences(|p| {
+                    p.panel.hover = None;
+                    p.panel.pressed = None;
+                });
                 redraw(window);
             }
             MESSAGE_RECORD_HOTKEY => {
@@ -1785,7 +1929,29 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
                 return 1;
             }
-            WM_LBUTTONUP => settings_click(window, point_from(lparam)),
+            WM_LBUTTONDOWN => {
+                let at = point_from(lparam);
+                SetCapture(window);
+                let changed = with_preferences(|p| {
+                    let point = Point { x: at.x / p.scale, y: at.y / p.scale };
+                    let hit = SETTINGS.with(|s| p.panel.hit_at(&s.borrow(), point));
+                    std::mem::replace(&mut p.panel.pressed, hit) != hit
+                });
+                if changed == Some(true) {
+                    redraw(window);
+                }
+            }
+            WM_LBUTTONUP => {
+                with_preferences(|p| p.panel.pressed = None);
+                ReleaseCapture();
+                settings_click(window, point_from(lparam));
+            }
+            WM_CAPTURECHANGED => {
+                let changed = with_preferences(|p| p.panel.pressed.take().is_some());
+                if changed == Some(true) {
+                    redraw(window);
+                }
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if !settings_key(window, current_hotkey(wparam, lparam)) {
                     return DefWindowProcW(window, message, wparam, lparam);

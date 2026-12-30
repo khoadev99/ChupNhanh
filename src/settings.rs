@@ -55,7 +55,7 @@ impl Tool {
     pub fn styles(self) -> &'static [&'static str] {
         match self {
             Tool::Line => &["Liền", "Nét đứt"],
-            Tool::Arrow => &["Thon", "Đều", "Hai đầu"],
+            Tool::Arrow => &["Thon", "Đều", "Hai đầu", "Kích thước"],
             Tool::Rectangle => &["Viền", "Bo góc", "Tô đặc"],
             Tool::Ellipse => &["Viền", "Tô đặc"],
             Tool::Marker => &["Nhạt", "Vừa", "Đậm"],
@@ -293,17 +293,19 @@ pub struct Settings {
     pub save_folder: String,
     pub save_on_copy: bool,
     pub auto_copy: bool,
+    pub remember_selection: bool,
     pub update_repo: String,
 }
 
-pub const DEFAULT_MAGENTA: Rgb = (217, 22, 152); // #D91698
+pub const DEFAULT_MAGENTA: Rgb = (217, 22, 152); // #D91698 (4.65:1 với #FFFFFF)
+pub const SETTINGS_VERSION: u32 = 2;
 
 pub const ACCENT_PRESETS: [(&str, Rgb); 5] = [
     ("Magenta", DEFAULT_MAGENTA),
-    ("Tím", (139, 92, 246)),
-    ("Xanh dương", (30, 136, 229)),
-    ("Xanh lá", (16, 185, 129)),
-    ("Cam", (249, 115, 22)),
+    ("Tím", (124, 58, 237)),         // #7C3AED (5.70:1 với #FFFFFF)
+    ("Xanh dương", (21, 101, 192)),  // #1565C0 (5.75:1 với #FFFFFF)
+    ("Xanh lá", (4, 120, 87)),       // #047857 (5.48:1 với #FFFFFF)
+    ("Cam", (194, 65, 12)),          // #C2410C (5.18:1 với #FFFFFF)
 ];
 
 pub const DEFAULT_PALETTE: [Rgb; 8] = [
@@ -348,6 +350,7 @@ impl Default for Settings {
             save_folder: String::new(),
             save_on_copy: false,
             auto_copy: true,
+            remember_selection: false,
             update_repo: crate::update::DEFAULT_UPDATE_REPO.to_string(),
         }
     }
@@ -398,6 +401,7 @@ impl Settings {
         let mut put = |key: String, value: String| {
             out.push_str(&format!("{key}={value}\n"));
         };
+        put("version".into(), SETTINGS_VERSION.to_string());
         for (i, c) in self.palette.iter().enumerate() {
             put(format!("palette.{i}"), hex(*c));
         }
@@ -425,13 +429,21 @@ impl Settings {
         put("save_folder".into(), self.save_folder.clone());
         put("save_on_copy".into(), self.save_on_copy.to_string());
         put("auto_copy".into(), self.auto_copy.to_string());
+        put("remember_selection".into(), self.remember_selection.to_string());
         put("update_repo".into(), self.update_repo.clone());
         out
     }
 
     /// Dòng lạ hoặc giá trị hỏng được bỏ qua, giữ mặc định.
     pub fn parse(text: &str) -> Settings {
+        Self::parse_with_migration(text).0
+    }
+
+    /// Phân tích cấu hình và tự nâng cấp `default_tool=Move` của các bản cũ (< v2) sang `Tool::Arrow`.
+    /// Trả về `(settings, migrated)`.
+    pub fn parse_with_migration(text: &str) -> (Settings, bool) {
         let mut s = Settings::default();
+        let mut version = 0u32;
         for line in text.trim_start_matches('\u{FEFF}').lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let (name, index) = match key.split_once('.') {
@@ -440,6 +452,7 @@ impl Settings {
             };
             let number = value.parse::<u32>().ok();
             match name {
+                "version" => version = number.unwrap_or(0),
                 "palette" => {
                     if let (Some(slot), Some(c)) = (s.palette.get_mut(index), parse_hex(value)) {
                         *slot = c;
@@ -492,6 +505,7 @@ impl Settings {
                 "save_folder" => s.save_folder = value.to_string(),
                 "save_on_copy" => s.save_on_copy = value == "true",
                 "auto_copy" => s.auto_copy = value == "true",
+                "remember_selection" => s.remember_selection = value == "true",
                 "update_repo" => {
                     if let Some(repo) = crate::update::normalize_repo(value) {
                         s.update_repo = repo;
@@ -500,7 +514,12 @@ impl Settings {
                 _ => {}
             }
         }
-        s
+        let mut migrated = false;
+        if version < SETTINGS_VERSION && s.default_tool == Tool::Move {
+            s.default_tool = Tool::Arrow;
+            migrated = true;
+        }
+        (s, migrated)
     }
 }
 
@@ -515,11 +534,12 @@ mod tests {
             save_folder: "D:\\Ảnh = chụp".into(),
             default_tool: Tool::Pen,
             auto_copy: false,
+            remember_selection: true,
             theme: Theme::Dark,
             ..Settings::default()
         };
         s.palette[7] = (1, 2, 3);
-        s.tools[Tool::Arrow.index()].style = 2;
+        s.tools[Tool::Arrow.index()].style = 3;
         s.capture_hotkeys[1] = Hotkey::NONE;
         assert_eq!(Settings::parse(&s.serialize()), s);
     }
@@ -539,6 +559,7 @@ mod tests {
         assert_eq!(s.theme, Theme::System);
         assert_eq!(s.default_tool, Tool::Arrow);
         assert!(s.auto_copy);
+        assert!(!s.remember_selection);
         assert!(!Theme::Light.is_dark(true));
         assert!(Theme::Dark.is_dark(false));
         assert!(Theme::System.is_dark(true));
@@ -549,6 +570,15 @@ mod tests {
     fn missing_auto_copy_defaults_to_true() {
         assert!(Settings::parse("dim=40\n").auto_copy);
         assert!(!Settings::parse("auto_copy=false\n").auto_copy);
+    }
+
+    #[test]
+    fn remember_selection_round_trip_and_arrow_styles() {
+        assert!(!Settings::parse("dim=40\n").remember_selection);
+        assert!(Settings::parse("remember_selection=true\n").remember_selection);
+        assert_eq!(Tool::Arrow.styles(), &["Thon", "Đều", "Hai đầu", "Kích thước"]);
+        let parsed = Settings::parse("tool.3=D91698,1,3\n");
+        assert_eq!(parsed.tools[Tool::Arrow.index()].style, 3);
     }
 
     #[test]
@@ -624,5 +654,21 @@ mod tests {
             Settings::parse("update_repo= /khoadev99/ChupNhanh/ \n").update_repo,
             "khoadev99/ChupNhanh"
         );
+    }
+
+    #[test]
+    fn legacy_settings_migrates_move_default_to_arrow() {
+        let (legacy, migrated) = Settings::parse_with_migration("default_tool=0\ndim=45\n");
+        assert!(migrated);
+        assert_eq!(legacy.default_tool, Tool::Arrow);
+        assert_eq!(legacy.dim, 45);
+
+        let (v2, migrated_v2) = Settings::parse_with_migration("version=2\ndefault_tool=0\n");
+        assert!(!migrated_v2);
+        assert_eq!(v2.default_tool, Tool::Move);
+
+        let round_tripped = Settings::parse_with_migration(&Settings::default().serialize());
+        assert!(!round_tripped.1);
+        assert_eq!(round_tripped.0.default_tool, Tool::Arrow);
     }
 }

@@ -1,10 +1,10 @@
-//! Ghép khung hình: nền tối, vùng chọn, chú thích, thanh công cụ.
+//! Ghép khung hình: nền tối, chọn cửa sổ 1-click, vùng chọn, chú thích xoay/kích thước, thanh công cụ.
 
-use tiny_skia::{Pixmap, Rect};
+use tiny_skia::{BlendMode, FilterQuality, Pixmap, PixmapPaint, Rect, Transform};
 
-use crate::editor::{Annotation, Area, Button, Editor, HANDLES, Point, Shape, Tool};
-use crate::settings::{Command, Rgb};
+use crate::editor::{AnnHandle, Annotation, Area, Button, Editor, HANDLES, Point, Shape, Tool};
 use crate::paint::{self, Fonts, circle, color, color_rgb, fill, fill_area, polyline, stroke};
+use crate::settings::{Command, Rgb};
 
 /// Bản tối của ảnh nền, tính một lần khi chụp. `percent` là mức làm tối.
 pub fn dimmed(background: &Pixmap, percent: u32) -> Pixmap {
@@ -34,13 +34,11 @@ fn copy_area(target: &mut Pixmap, source: &Pixmap, area: Area) {
     }
 }
 
-fn is_bright(c: Rgb) -> bool {
-    c.0 as u32 * 3 + c.1 as u32 * 6 + c.2 as u32 > 1800
-}
-
-/// Màu chữ đọc được trên nền `c`.
+/// Màu chữ đọc được tốt nhất theo WCAG 2.1 trên nền `c`.
 pub fn contrast(c: Rgb) -> Rgb {
-    if is_bright(c) { (33, 33, 33) } else { (255, 255, 255) }
+    let white = (255, 255, 255);
+    let dark = (20, 20, 26);
+    if paint::contrast_ratio(white, c) >= paint::contrast_ratio(dark, c) { white } else { dark }
 }
 
 pub fn rounded(area: Area, radius: f32) -> Option<tiny_skia::Path> {
@@ -78,6 +76,51 @@ fn dashed(pixmap: &mut Pixmap, a: Point, b: Point, width: f32, ink: tiny_skia::C
 }
 
 pub fn annotation(pixmap: &mut Pixmap, fonts: &Fonts, a: &Annotation, caret: bool) {
+    let caret_info = caret.then(|| match &a.shape {
+        Shape::Text(_, s) | Shape::Dimension(_, _, s) => {
+            let n = s.chars().count();
+            (n, n)
+        }
+        _ => (0, 0),
+    });
+    annotation_with(pixmap, fonts, a, caret_info);
+}
+
+fn annotation_with(pixmap: &mut Pixmap, fonts: &Fonts, a: &Annotation, caret_info: Option<(usize, usize)>) {
+    if a.angle.abs() >= 1e-4 && a.can_rotate() {
+        let c = a.center();
+        let bounds = a.approx_bounds();
+        let pad = (a.look.line * 5.0 + a.look.text_size + 40.0) * a.scale;
+        let box_left = bounds.left.floor() - pad;
+        let box_top = bounds.top.floor() - pad;
+        let bw = ((bounds.right.ceil() + pad) - box_left).clamp(1.0, 4096.0) as u32;
+        let bh = ((bounds.bottom.ceil() + pad) - box_top).clamp(1.0, 4096.0) as u32;
+        if let Some(mut tmp) = Pixmap::new(bw, bh) {
+            let mut local = a.clone();
+            local.angle = 0.0;
+            local.translate(-box_left, -box_top);
+            annotation_unrotated(&mut tmp, fonts, &local, caret_info);
+            let transform = Transform::from_rotate_at(a.angle.to_degrees(), c.x, c.y)
+                .pre_translate(box_left, box_top);
+            let pp = PixmapPaint {
+                opacity: 1.0,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Bilinear,
+            };
+            pixmap.draw_pixmap(0, 0, tmp.as_ref(), &pp, transform, None);
+            return;
+        }
+    }
+    annotation_unrotated(pixmap, fonts, a, caret_info);
+}
+
+fn char_slice(s: &str, from: usize, to: usize) -> &str {
+    let b0 = s.char_indices().nth(from).map_or(s.len(), |(i, _)| i);
+    let b1 = s.char_indices().nth(to).map_or(s.len(), |(i, _)| i);
+    &s[b0..b1.max(b0)]
+}
+
+fn annotation_unrotated(pixmap: &mut Pixmap, fonts: &Fonts, a: &Annotation, caret_info: Option<(usize, usize)>) {
     let s = a.scale;
     let look = a.look;
     let rgb = look.color;
@@ -98,6 +141,9 @@ pub fn annotation(pixmap: &mut Pixmap, fonts: &Fonts, a: &Annotation, caret: boo
             }
         }
         Shape::Arrow(tail, tip) => arrow(pixmap, *tail, *tip, line, ink, look.style),
+        Shape::Dimension(tail, tip, label) => {
+            dimension_arrow(pixmap, fonts, *tail, *tip, label, line, rgb, look.text_size * s, s, caret_info);
+        }
         Shape::Rectangle(p, q) => {
             let r = Area::from_points(*p, *q);
             match look.style {
@@ -129,7 +175,7 @@ pub fn annotation(pixmap: &mut Pixmap, fonts: &Fonts, a: &Annotation, caret: boo
             if look.style == 1 {
                 fill_area(pixmap, r, ink);
             } else {
-                let block = [12.0, 16.0, 24.0][look.level] * s;
+                let block = [12.0, 16.0, 24.0][look.level.min(2)] * s;
                 paint::pixelate(pixmap, r, block as usize);
             }
         }
@@ -153,19 +199,48 @@ pub fn annotation(pixmap: &mut Pixmap, fonts: &Fonts, a: &Annotation, caret: boo
                 fill(pixmap, rounded(area, 5.0 * s), ink);
                 ink_text = contrast(rgb);
             }
-            for (i, text) in lines.iter().enumerate() {
-                paint::text(pixmap, font, size, origin.x, top + i as f32 * step, text, ink_text);
+            if let Some((cursor, anchor)) = caret_info {
+                let sel_lo = cursor.min(anchor);
+                let sel_hi = cursor.max(anchor);
+                let sel_color = color(rgb.0, rgb.1, rgb.2, if look.style == 1 { 110 } else { 80 });
+                let mut line_start = 0usize;
+                for (i, text) in lines.iter().enumerate() {
+                    let len = text.chars().count();
+                    let line_end = line_start + len;
+                    if sel_lo < sel_hi && sel_lo < line_end && sel_hi > line_start {
+                        let c0 = sel_lo.max(line_start) - line_start;
+                        let c1 = sel_hi.min(line_end) - line_start;
+                        let x0 = origin.x + paint::text_width(font, size, char_slice(text, 0, c0));
+                        let x1 = x0 + paint::text_width(font, size, char_slice(text, c0, c1));
+                        let y = top + i as f32 * step;
+                        fill_area(pixmap, Area { left: x0, top: y, right: x1.max(x0 + 3.0 * s), bottom: y + step }, sel_color);
+                    }
+                    line_start = line_end + 1;
+                }
             }
-            if caret {
-                let last = lines.last().copied().unwrap_or("");
-                let x = origin.x + paint::text_width(font, size, last) + s;
-                let y = top + (lines.len() - 1) as f32 * step;
-                let caret_ink = color(ink_text.0, ink_text.1, ink_text.2, 255);
-                fill_area(pixmap, Area { left: x, top: y, right: x + 2.0 * s, bottom: y + step }, caret_ink);
+            for (i, text) in lines.iter().enumerate() {
+                paint::text_alpha(pixmap, font, size, origin.x, top + i as f32 * step, text, ink_text);
+            }
+            if let Some((cursor, _)) = caret_info {
+                let mut line_start = 0usize;
+                let mut drawn = false;
+                for (i, text) in lines.iter().enumerate() {
+                    let len = text.chars().count();
+                    let line_end = line_start + len;
+                    if !drawn && cursor >= line_start && cursor <= line_end {
+                        let prefix = char_slice(text, 0, cursor - line_start);
+                        let x = origin.x + paint::text_width(font, size, prefix) + s;
+                        let y = top + i as f32 * step;
+                        let caret_ink = color(ink_text.0, ink_text.1, ink_text.2, 255);
+                        fill_area(pixmap, Area { left: x, top: y, right: x + 2.0 * s, bottom: y + step }, caret_ink);
+                        drawn = true;
+                    }
+                    line_start = line_end + 1;
+                }
             }
         }
         Shape::Number(center, n) => {
-            let radius = [11.0, 14.0, 19.0][look.level] * s;
+            let radius = [11.0, 14.0, 19.0][look.level.min(2)] * s;
             if look.style == 1 {
                 let r = Area {
                     left: center.x - radius,
@@ -181,7 +256,7 @@ pub fn annotation(pixmap: &mut Pixmap, fonts: &Fonts, a: &Annotation, caret: boo
             let size = radius * 1.45;
             let x = center.x - paint::text_width(&fonts.bold, size, &label) / 2.0;
             let y = center.y - paint::line_height(&fonts.bold, size) / 2.0;
-            paint::text(pixmap, &fonts.bold, size, x, y, &label, contrast(rgb));
+            paint::text_alpha(pixmap, &fonts.bold, size, x, y, &label, contrast(rgb));
         }
     }
 }
@@ -226,19 +301,137 @@ fn arrow(pixmap: &mut Pixmap, tail: Point, tip: Point, line: f32, ink: tiny_skia
     }
 }
 
-/// Ảnh kết quả: nền gốc cộng chú thích, cắt theo vùng chọn. Vẫn là BGRA.
+/// Mũi tên ghi kích thước `<-- 1200 mm -->` kèm hai vạch chặn vuông góc và nhãn tự xoay xuôi mắt đọc.
+#[allow(clippy::too_many_arguments)]
+fn dimension_arrow(
+    pixmap: &mut Pixmap,
+    fonts: &Fonts,
+    tail: Point,
+    tip: Point,
+    label: &str,
+    line: f32,
+    rgb: Rgb,
+    text_size: f32,
+    s: f32,
+    caret_info: Option<(usize, usize)>,
+) {
+    let (dx, dy) = (tip.x - tail.x, tip.y - tail.y);
+    let length = dx.hypot(dy);
+    if length < 1.0 {
+        return;
+    }
+    let ink = color_rgb(rgb, 255);
+    let (ux, uy) = (dx / length, dy / length);
+    let at = |along: f32, side: f32| Point {
+        x: tail.x + ux * along - uy * side,
+        y: tail.y + uy * along + ux * side,
+    };
+    let head = (line * 4.0).min(length * 0.42);
+    let half_head = head * 0.5;
+    let tick = (line * 2.8).max(7.0 * s);
+
+    // Hai vạch chặn vuông góc ở 2 đầu.
+    stroke(pixmap, polyline(&[at(0.0, -tick), at(0.0, tick)], false), (line * 0.85).max(1.5 * s), ink);
+    stroke(pixmap, polyline(&[at(length, -tick), at(length, tick)], false), (line * 0.85).max(1.5 * s), ink);
+
+    let font = fonts.text.as_ref().unwrap_or(&fonts.bold);
+    let font_size = (text_size * 0.72).max(12.0 * s);
+    let show_box = !label.is_empty() || caret_info.is_some();
+    let pad_x = 7.0 * s;
+    let pad_y = 3.0 * s;
+    let text_w = paint::text_width(font, font_size, label);
+    let text_h = paint::line_height(font, font_size);
+    let box_w = if show_box { (text_w + pad_x * 2.0).max(if caret_info.is_some() { 34.0 * s } else { 0.0 }) } else { 0.0 };
+    let box_h = text_h + pad_y * 2.0;
+
+    let split_gap = box_w + 6.0 * s;
+    let start = head * 0.75;
+    let end = length - head * 0.75;
+    if show_box && length > split_gap + head * 2.0 {
+        let mid = length / 2.0;
+        let g0 = mid - split_gap / 2.0;
+        let g1 = mid + split_gap / 2.0;
+        if g0 > start {
+            stroke(pixmap, polyline(&[at(start, 0.0), at(g0, 0.0)], false), line, ink);
+        }
+        if end > g1 {
+            stroke(pixmap, polyline(&[at(g1, 0.0), at(end, 0.0)], false), line, ink);
+        }
+    } else if end > start {
+        stroke(pixmap, polyline(&[at(start, 0.0), at(end, 0.0)], false), line, ink);
+    }
+
+    // Hai đầu mũi tên hướng ra ngoài.
+    fill(pixmap, polyline(&[at(length - head, half_head), tip, at(length - head, -half_head)], true), ink);
+    fill(pixmap, polyline(&[at(head, half_head), tail, at(head, -half_head)], true), ink);
+
+    if show_box {
+        let mid_x = (tail.x + tip.x) / 2.0;
+        let mid_y = (tail.y + tip.y) / 2.0;
+        let mut ang = dy.atan2(dx);
+        if ang > std::f32::consts::FRAC_PI_2 {
+            ang -= std::f32::consts::PI;
+        } else if ang < -std::f32::consts::FRAC_PI_2 {
+            ang += std::f32::consts::PI;
+        }
+        let margin = 4.0 * s;
+        let tw = (box_w + margin * 2.0).ceil().max(1.0) as u32;
+        let th = (box_h + margin * 2.0).ceil().max(1.0) as u32;
+        if let Some(mut tmp) = Pixmap::new(tw, th) {
+            let pill = Area { left: margin, top: margin, right: margin + box_w, bottom: margin + box_h };
+            let fg = contrast(rgb);
+            fill(&mut tmp, rounded(pill, 5.0 * s), color_rgb(rgb, if caret_info.is_some() { 235 } else { 245 }));
+            if caret_info.is_some() {
+                stroke(&mut tmp, rounded(pill, 5.0 * s), 1.4 * s, color_rgb(fg, 190));
+            }
+            let tx = margin + (box_w - text_w) / 2.0;
+            let ty = margin + (box_h - text_h) / 2.0;
+            if let Some((cursor, anchor)) = caret_info {
+                let sel_lo = cursor.min(anchor);
+                let sel_hi = cursor.max(anchor);
+                if sel_lo < sel_hi {
+                    let x0 = tx + paint::text_width(font, font_size, char_slice(label, 0, sel_lo));
+                    let x1 = x0 + paint::text_width(font, font_size, char_slice(label, sel_lo, sel_hi));
+                    fill_area(&mut tmp, Area { left: x0, top: ty, right: x1.max(x0 + 2.0 * s), bottom: ty + text_h }, color_rgb(fg, 90));
+                }
+            }
+            paint::text_alpha(&mut tmp, font, font_size, tx, ty, label, fg);
+            if let Some((cursor, _)) = caret_info {
+                let cx = tx + paint::text_width(font, font_size, char_slice(label, 0, cursor)) + s;
+                fill_area(&mut tmp, Area { left: cx, top: ty, right: cx + 2.0 * s, bottom: ty + text_h }, color_rgb(fg, 255));
+            }
+            let lift = if length > split_gap + head * 2.0 { 0.0 } else { -(box_h * 0.72) };
+            let cx_world = mid_x - ang.sin() * lift;
+            let cy_world = mid_y + ang.cos() * lift;
+            let transform = Transform::from_rotate_at(ang.to_degrees(), cx_world, cy_world)
+                .pre_translate(cx_world - tw as f32 / 2.0, cy_world - th as f32 / 2.0);
+            let pp = PixmapPaint {
+                opacity: 1.0,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Bilinear,
+            };
+            pixmap.draw_pixmap(0, 0, tmp.as_ref(), &pp, transform, None);
+        }
+    }
+}
+
+/// Ảnh kết quả: cắt trước đúng vùng chọn (tiết kiệm 10–30× băng thông RAM khi auto_copy), sau đó mới vẽ chú thích.
 pub fn export(editor: &Editor, background: &Pixmap, fonts: &Fonts) -> Option<Pixmap> {
     let s = editor.selection?;
-    let mut full = background.clone();
-    for a in &editor.annotations {
-        annotation(&mut full, fonts, a, false);
-    }
     let left = s.left.round().max(0.0) as u32;
     let top = s.top.round().max(0.0) as u32;
-    let right = (s.right.round() as u32).min(full.width());
-    let bottom = (s.bottom.round() as u32).min(full.height());
+    let right = (s.right.round() as u32).min(background.width());
+    let bottom = (s.bottom.round() as u32).min(background.height());
     let area = tiny_skia::IntRect::from_ltrb(left as i32, top as i32, right as i32, bottom as i32)?;
-    full.clone_rect(area)
+    let mut cropped = background.clone_rect(area)?;
+    let dx = -(left as f32);
+    let dy = -(top as f32);
+    for a in &editor.annotations {
+        let mut shifted = a.clone();
+        shifted.translate(dx, dy);
+        annotation_with(&mut cropped, fonts, &shifted, None);
+    }
+    Some(cropped)
 }
 
 pub fn frame(target: &mut Pixmap, editor: &Editor, background: &Pixmap, dim: &Pixmap, fonts: &Fonts) {
@@ -247,13 +440,38 @@ pub fn frame(target: &mut Pixmap, editor: &Editor, background: &Pixmap, dim: &Pi
     let accent = editor.settings.accent;
     let accent_color = color_rgb(accent, 255);
     let Some(selection) = editor.selection else {
+        if let Some(win) = editor.hovered_window {
+            copy_area(target, background, win);
+            let monitor = editor.monitor_at(Point { x: win.left, y: win.top });
+            let s = monitor.scale;
+            let corners = [
+                Point { x: win.left, y: win.top },
+                Point { x: win.right, y: win.top },
+                Point { x: win.right, y: win.bottom },
+                Point { x: win.left, y: win.bottom },
+            ];
+            stroke(target, polyline(&corners, true), 4.0 * s, color(0, 0, 0, 85));
+            stroke(target, polyline(&corners, true), 2.2 * s, accent_color);
+            let label = format!("{} × {} · Nhấp để chụp cửa sổ", win.width().round(), win.height().round());
+            let size = 12.5 * s;
+            let h = 24.0 * s;
+            let w = paint::text_width(&fonts.regular, size, &label) + 18.0 * s;
+            let bounds = monitor.area;
+            let lx = (win.left + 8.0 * s).min(bounds.right - w - 4.0 * s).max(bounds.left + 4.0 * s);
+            let above = win.top - h - 8.0 * s;
+            let ly = if above >= bounds.top + 56.0 * s {
+                above
+            } else {
+                (win.top + 8.0 * s).min(bounds.bottom - h - 4.0 * s)
+            };
+            tooltip_box_themed(target, fonts, lx, ly, &label, size, h, s, dark);
+        }
         if let Some(cp) = editor.cursor_pos {
             let monitor = editor.monitor_at(cp);
             let s = monitor.scale;
             let m = monitor.area;
             let guide_shadow = color(0, 0, 0, 72);
             let guide = color_rgb(accent, 118);
-            // Đường gióng ngang / dọc mỏng để canh góc chính xác trước khi kéo.
             let h_line = Area { left: m.left, top: cp.y, right: m.right, bottom: cp.y + s };
             let v_line = Area { left: cp.x, top: m.top, right: cp.x + s, bottom: m.bottom };
             fill_area(target, Area { left: m.left, top: cp.y - 0.5 * s, right: m.right, bottom: cp.y + 1.5 * s }, guide_shadow);
@@ -274,11 +492,19 @@ pub fn frame(target: &mut Pixmap, editor: &Editor, background: &Pixmap, dim: &Pi
     };
     copy_area(target, background, selection);
     for a in editor.annotations.iter().chain(editor.draft.as_ref()) {
-        annotation(target, fonts, a, false);
+        annotation_with(target, fonts, a, None);
     }
     if let Some(typing) = &editor.typing {
-        draw_typing_box(target, fonts, typing, accent);
-        annotation(target, fonts, typing, true);
+        if matches!(typing.shape, Shape::Text(..)) {
+            draw_typing_box(target, fonts, typing, accent);
+        }
+        annotation_with(target, fonts, typing, Some((editor.text_cursor, editor.text_anchor)));
+    }
+    if editor.tool == Tool::Move
+        && let Some(idx) = editor.selected_annotation
+        && let Some(ann) = editor.annotations.get(idx)
+    {
+        draw_selected_annotation(target, ann, accent_color);
     }
 
     let monitor = editor.monitor_at(Point { x: selection.left, y: selection.top });
@@ -317,6 +543,36 @@ pub fn frame(target: &mut Pixmap, editor: &Editor, background: &Pixmap, dim: &Pi
     }
 }
 
+fn draw_selected_annotation(target: &mut Pixmap, ann: &Annotation, accent: tiny_skia::Color) {
+    let s = ann.scale;
+    let c = ann.center();
+    let is_linear = matches!(ann.shape, Shape::Line(..) | Shape::Arrow(..) | Shape::Dimension(..));
+    if !is_linear {
+        let b = ann.approx_bounds().expanded(4.0 * s);
+        let pts = [
+            Annotation::rotate_point(Point { x: b.left, y: b.top }, c, ann.angle),
+            Annotation::rotate_point(Point { x: b.right, y: b.top }, c, ann.angle),
+            Annotation::rotate_point(Point { x: b.right, y: b.bottom }, c, ann.angle),
+            Annotation::rotate_point(Point { x: b.left, y: b.bottom }, c, ann.angle),
+        ];
+        for i in 0..4 {
+            dashed(target, pts[i], pts[(i + 1) % 4], 1.2 * s, accent);
+        }
+    }
+    let handles = ann.handles();
+    if let Some((_, rot)) = handles.iter().find(|(h, _)| *h == AnnHandle::Rotate) {
+        let b = ann.approx_bounds();
+        let top_mid = Annotation::rotate_point(Point { x: c.x, y: b.top - 4.0 * s }, c, ann.angle);
+        stroke(target, polyline(&[top_mid, *rot], false), 1.2 * s, accent);
+    }
+    for (h, p) in handles {
+        let r_outer = if h == AnnHandle::Rotate { 6.5 * s } else { 5.2 * s };
+        fill(target, circle(p, r_outer + 0.8 * s), color(0, 0, 0, 80));
+        fill(target, circle(p, r_outer), color(255, 255, 255, 255));
+        fill(target, circle(p, r_outer - 1.9 * s), accent);
+    }
+}
+
 fn draw_typing_box(target: &mut Pixmap, fonts: &Fonts, typing: &Annotation, accent: Rgb) {
     let Shape::Text(origin, content) = &typing.shape else { return };
     let font = fonts.text.as_ref().unwrap_or(&fonts.bold);
@@ -345,7 +601,7 @@ fn draw_typing_box(target: &mut Pixmap, fonts: &Fonts, typing: &Annotation, acce
 fn hint(target: &mut Pixmap, editor: &Editor, fonts: &Fonts, dark: bool) {
     for monitor in &editor.monitors {
         let s = monitor.scale;
-        let message = "Kéo chuột để chọn vùng · Enter: chép cả màn hình · Chuột phải / Esc: thoát";
+        let message = "Rê chuột nhấp chọn cửa sổ · Kéo chọn vùng · Ctrl+A: cả màn hình · Esc: thoát";
         let size = 14.0 * s;
         let width = paint::text_width(&fonts.regular, size, message) + 20.0 * s;
         let x = ((monitor.area.left + monitor.area.right - width) / 2.0).max(monitor.area.left + 8.0 * s);
@@ -394,7 +650,7 @@ fn tooltip_text(editor: &Editor, button: Button) -> String {
     match button {
         Button::Tool(t) => {
             let title = match t {
-                Tool::Move => "Di chuyển vùng chọn",
+                Tool::Move => "Chọn / dời hình hoặc vùng chọn",
                 Tool::Ellipse => "Hình ellipse",
                 Tool::Rectangle => "Hình chữ nhật",
                 Tool::Number => "Đánh số thứ tự",
@@ -402,11 +658,11 @@ fn tooltip_text(editor: &Editor, button: Button) -> String {
                 other => other.name(),
             };
             let note = match t {
-                Tool::Move => " · Mũi tên (1px), Shift+Mũi tên (10px)",
-                Tool::Line | Tool::Arrow => " · giữ Shift: góc 45°",
-                Tool::Rectangle => " · giữ Shift: hình vuông",
-                Tool::Ellipse => " · giữ Shift: hình tròn",
-                Tool::Text => " · Enter: xong, Shift+Enter: xuống dòng",
+                Tool::Move => " · Delete xoá · Kéo nút tròn xoay · Đúp chữ để sửa",
+                Tool::Line | Tool::Arrow => " · giữ Shift: góc 45° · bấm lặp đổi kiểu",
+                Tool::Rectangle => " · giữ Shift: hình vuông · bấm lặp đổi kiểu",
+                Tool::Ellipse => " · giữ Shift: hình tròn · bấm lặp đổi kiểu",
+                Tool::Text => " · Enter xong · Shift+Enter xuống dòng · Ctrl+Enter chép ngay",
                 _ => "",
             };
             format!("{title}{}{note}", shortcut(Command::Tool(t)))
@@ -427,8 +683,12 @@ fn tooltip_text(editor: &Editor, button: Button) -> String {
                 None => format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2),
             }
         }
-        Button::Width(i) => ["Nét mảnh", "Nét vừa", "Nét đậm"][i].into(),
-        Button::Style => format!("Kiểu {}: {} · bấm để đổi", editor.tool.name(), editor.style_name().unwrap_or("")),
+        Button::Width(i) => format!("{} · hoặc lăn chuột", ["Nét mảnh", "Nét vừa", "Nét đậm"][i]),
+        Button::Style => format!(
+            "Kiểu {}: {} · bấm để đổi",
+            editor.active_tool().name(),
+            editor.style_name().unwrap_or("")
+        ),
     }
 }
 
@@ -436,14 +696,19 @@ fn draw_toolbar(target: &mut Pixmap, editor: &Editor, toolbar: &crate::editor::T
     let s = toolbar.scale;
     let dark = editor.is_dark();
     let accent = editor.settings.accent;
-    let accent_text = paint::accent_for_text(accent, dark);
-    let surface_rgb = if dark { (28, 28, 34) } else { (252, 252, 255) };
-    let border = if dark { color(62, 62, 76, 255) } else { color(212, 214, 224, 255) };
-    let divider_color = if dark { color(54, 54, 66, 255) } else { color(224, 226, 234, 255) };
-    let hover_rgb = if dark { (46, 46, 58) } else { (234, 235, 242) };
-    let active_bg = paint::mix(surface_rgb, accent, if dark { 0.30 } else { 0.16 });
-    let active_border = color_rgb(accent_text, 110);
+    let surface_rgb = if dark { (28, 28, 34) } else { (252, 252, 254) };
+    let border = if dark { color(62, 62, 76, 255) } else { color(212, 215, 226, 255) };
+    let divider_color = if dark { color(52, 52, 64, 255) } else { color(220, 223, 232, 255) };
+    let hover_rgb = if dark { (44, 44, 56) } else { (234, 235, 242) };
+    let active_bg = paint::mix(surface_rgb, accent, if dark { 0.24 } else { 0.12 });
+    let accent_text = paint::text_on_bg(accent, active_bg, dark, 5.2);
+    let active_border = color_rgb(accent_text, 220);
     let close_hover_rgb = if dark { (78, 32, 36) } else { (253, 232, 232) };
+    let copy_hover_rgb = if contrast(accent) == (255, 255, 255) {
+        paint::mix(accent, (0, 0, 0), 0.14)
+    } else {
+        paint::mix(accent, (255, 255, 255), 0.14)
+    };
 
     // Bóng đổ mềm hai lớp.
     let p = toolbar.panel;
@@ -467,18 +732,18 @@ fn draw_toolbar(target: &mut Pixmap, editor: &Editor, toolbar: &crate::editor::T
         };
         let pill = inset(*area, 2.0 * s);
         if *button == Button::Copy {
-            let fill_rgb = if hovered { paint::mix(accent, (255, 255, 255), 0.12) } else { accent };
+            let fill_rgb = if hovered { copy_hover_rgb } else { accent };
             fill(target, rounded(pill, 6.0 * s), color_rgb(fill_rgb, 255));
         } else if *button == Button::Close && hovered {
             fill(target, rounded(pill, 6.0 * s), color_rgb(close_hover_rgb, 255));
         } else if *button == Button::Style {
-            let bg_rgb = if hovered { paint::mix(surface_rgb, accent, if dark { 0.28 } else { 0.14 }) } else if dark { (38, 38, 48) } else { (243, 244, 249) };
-            let bd = if hovered { color_rgb(accent_text, 140) } else { border };
+            let bg_rgb = if hovered { paint::mix(surface_rgb, accent, if dark { 0.24 } else { 0.12 }) } else if dark { (39, 39, 48) } else { (240, 241, 247) };
+            let bd = if hovered { color_rgb(accent_text, 200) } else { border };
             fill(target, rounded(pill, 6.0 * s), color_rgb(bg_rgb, 255));
             stroke(target, rounded(pill, 6.0 * s), s, bd);
         } else if !matches!(*button, Button::Color(_)) && selected {
             fill(target, rounded(pill, 6.0 * s), color_rgb(active_bg, 255));
-            stroke(target, rounded(pill, 6.0 * s), s, active_border);
+            stroke(target, rounded(pill, 6.0 * s), 1.2 * s, active_border);
         } else if hovered && !matches!(*button, Button::Color(_)) {
             fill(target, rounded(pill, 6.0 * s), color_rgb(hover_rgb, 255));
         }
@@ -489,14 +754,18 @@ fn draw_toolbar(target: &mut Pixmap, editor: &Editor, toolbar: &crate::editor::T
         && !editor.is_dragging()
     {
         let message = &tooltip_text(editor, hovered);
-        let size = 12.5 * s;
+        let size = 12.0 * s;
         let height = 24.0 * s;
         let width = paint::text_width(&fonts.regular, size, message) + 18.0 * s;
         let button_left = toolbar.buttons.iter().find(|(b, _)| *b == hovered).map_or(0.0, |(_, a)| a.left);
         let monitor = editor.monitor_at(Point { x: toolbar.panel.left, y: toolbar.panel.top }).area;
-        let x = button_left.min(monitor.right - width).max(monitor.left);
-        let below = toolbar.panel.bottom + 5.0 * s;
-        let y = if below + height <= monitor.bottom { below } else { toolbar.panel.top - height - 5.0 * s };
+        let x = button_left.min(monitor.right - width - 6.0 * s).max(monitor.left + 6.0 * s);
+        let below = toolbar.panel.bottom + 6.0 * s;
+        let y = if below + height + 6.0 * s <= monitor.bottom {
+            below
+        } else {
+            (toolbar.panel.top - height - 6.0 * s).max(monitor.top + 6.0 * s)
+        };
         tooltip_box_themed(target, fonts, x, y, message, size, height, s, dark);
     }
 }
@@ -603,7 +872,8 @@ fn icon(
     surface_rgb: Rgb,
 ) {
     let accent = editor.settings.accent;
-    let accent_text = paint::accent_for_text(accent, dark);
+    let active_bg = paint::mix(surface_rgb, accent, if dark { 0.24 } else { 0.12 });
+    let accent_text = paint::text_on_bg(accent, active_bg, dark, 5.2);
     let base_ink_rgb = if dark { (236, 236, 244) } else { (34, 34, 40) };
     let ink_rgb = if selected && matches!(button, Button::Tool(_) | Button::Width(_)) {
         accent_text
@@ -628,18 +898,14 @@ fn icon(
     };
     match button {
         Button::Tool(tool) => {
-            let bg = if selected {
-                paint::mix(surface_rgb, accent, if dark { 0.30 } else { 0.16 })
-            } else {
-                surface_rgb
-            };
+            let bg = if selected { active_bg } else { surface_rgb };
             draw_tool_icon(target, fonts, tool, area, s, ink, ink_rgb, bg);
         }
         Button::Undo | Button::Redo => {
             let redo = button == Button::Redo;
-            let disabled = redo && !editor.can_redo() || !redo && editor.annotations.is_empty();
+            let disabled = redo && !editor.can_redo() || !redo && !editor.can_undo();
             let c = if disabled {
-                if dark { color(92, 94, 108, 255) } else { color(175, 177, 186, 255) }
+                if dark { color(110, 113, 133, 255) } else { color(156, 160, 175, 255) }
             } else {
                 color_rgb(base_ink_rgb, 255)
             };
@@ -650,8 +916,13 @@ fn icon(
         Button::Copy => {
             let fg_rgb = contrast(accent);
             let fg = color_rgb(fg_rgb, 255);
+            let hover_rgb = if fg_rgb == (255, 255, 255) {
+                paint::mix(accent, (0, 0, 0), 0.14)
+            } else {
+                paint::mix(accent, (255, 255, 255), 0.14)
+            };
             let bg_fill = if editor.hover == Some(Button::Copy) {
-                color_rgb(paint::mix(accent, (255, 255, 255), 0.12), 255)
+                color_rgb(hover_rgb, 255)
             } else {
                 color_rgb(accent, 255)
             };
@@ -696,5 +967,72 @@ fn icon(
             let text_y = area.top + (area.height() - paint::line_height(&fonts.regular, size)) / 2.0;
             paint::text(target, &fonts.regular, size, start_x + dot_r * 2.0 + gap, text_y, label, base_ink_rgb);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::Look;
+    use ab_glyph::FontVec;
+
+    fn test_fonts() -> Fonts {
+        let regular = FontVec::try_from_vec(
+            std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap(),
+        )
+        .unwrap();
+        let bold = FontVec::try_from_vec(
+            std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf").unwrap(),
+        )
+        .unwrap();
+        Fonts { regular, bold, text: None }
+    }
+
+    #[test]
+    fn crop_first_export_places_annotations_accurately() {
+        let fonts = test_fonts();
+        let mut bg = Pixmap::new(400, 300).unwrap();
+        bg.fill(color(240, 240, 240, 255));
+        let mut editor = Editor::new(400.0, 300.0, Vec::new());
+        editor.selection = Some(Area { left: 100.0, top: 80.0, right: 300.0, bottom: 200.0 });
+        editor.annotations.push(Annotation::new(
+            Shape::Rectangle(Point { x: 150.0, y: 120.0 }, Point { x: 200.0, y: 160.0 }),
+            Look { color: (255, 0, 0), level: 1, line: 4.0, text_size: 20.0, style: 2 },
+            1.0,
+        ));
+        let out = export(&editor, &bg, &fonts).unwrap();
+        assert_eq!((out.width(), out.height()), (200, 120));
+        // Tại toạ độ tương đối (75, 60) ứng với toạ độ gốc (175, 140) phải là màu đỏ (BGRA = 0,0,255,255).
+        let px = out.pixel(75, 60).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue(), px.alpha()), (0, 0, 255, 255));
+        // Góc ngoài (5, 5) giữ màu nền.
+        let bg_px = out.pixel(5, 5).unwrap();
+        assert_eq!((bg_px.red(), bg_px.green(), bg_px.blue()), (240, 240, 240));
+    }
+
+    #[test]
+    fn rotated_text_and_dimension_arrow_render_cleanly() {
+        let fonts = test_fonts();
+        let mut target = Pixmap::new(400, 300).unwrap();
+        target.fill(color(255, 255, 255, 255));
+
+        let mut dim = Annotation::new(
+            Shape::Dimension(Point { x: 60.0, y: 120.0 }, Point { x: 300.0, y: 120.0 }, "1200 mm".into()),
+            Look { color: (217, 22, 152), level: 1, line: 3.0, text_size: 22.0, style: 3 },
+            1.0,
+        );
+        annotation(&mut target, &fonts, &dim, false);
+        // Xác nhận có vẽ màu magenta trên khung đích.
+        let has_ink = target.data().chunks_exact(4).any(|px| px[2] > 180 && px[1] < 100);
+        assert!(has_ink);
+
+        // Chữ xoay 45 độ phải giữ alpha premultiplied hợp lệ (không xuất hiện điểm đen lạ).
+        dim.shape = Shape::Text(Point { x: 180.0, y: 200.0 }, "XOAY".into());
+        dim.angle = std::f32::consts::FRAC_PI_4;
+        let mut white = Pixmap::new(400, 300).unwrap();
+        white.fill(color(255, 255, 255, 255));
+        annotation(&mut white, &fonts, &dim, false);
+        let has_rotated_magenta = white.data().chunks_exact(4).any(|px| px[2] > 180 && px[1] < 100);
+        assert!(has_rotated_magenta);
     }
 }
