@@ -545,7 +545,10 @@ impl Editor {
         let pad = 6.0 * scale;
         let row_gap = 4.0 * scale;
         let div = 9.0 * scale;
-        let width = 15.0 * cell + 2.0 * div + 2.0 * pad;
+        // Hàng dưới: các ô màu + 3 độ dày + ít nhất 4 ô cho nút kiểu. Nhiều màu thì thanh rộng ra.
+        let cells = FIRST_ROW.len().max(self.settings.palette.len() + 3 + 4);
+        let extra = (cells - FIRST_ROW.len()) as f32 * cell;
+        let width = cells as f32 * cell + 2.0 * div + 2.0 * pad;
         let height = 2.0 * cell + row_gap + 2.0 * pad;
         let gap = 10.0 * scale;
         let bounds = monitor.area;
@@ -573,16 +576,16 @@ impl Editor {
 
         for (i, b) in FIRST_ROW.iter().enumerate() {
             let offset = if i >= 12 {
-                2.0 * div
+                extra + 2.0 * div
             } else if i >= 10 {
-                div
+                extra + div
             } else {
                 0.0
             };
             buttons.push((*b, make_cell(left + pad + i as f32 * cell + offset, y0, cell)));
         }
-        dividers.push(make_div(left + pad + 10.0 * cell + 4.0 * scale, y0));
-        dividers.push(make_div(left + pad + 12.0 * cell + div + 4.0 * scale, y0));
+        dividers.push(make_div(left + pad + 10.0 * cell + extra + 4.0 * scale, y0));
+        dividers.push(make_div(left + pad + 12.0 * cell + extra + div + 4.0 * scale, y0));
 
         let palette_len = self.settings.palette.len();
         for i in 0..palette_len {
@@ -1886,6 +1889,19 @@ mod tests {
         e.press_button(Button::Color(5));
         e.command(Command::Tool(Tool::Marker));
         assert_eq!(e.color(), e.settings.palette[5]);
+    }
+
+    #[test]
+    fn toolbar_widens_to_hold_every_palette_color() {
+        let mut settings = Settings::default();
+        settings.palette.resize(12, (1, 2, 3));
+        let mut e = Editor::with_settings(1920.0, 1080.0, Vec::new(), settings);
+        e.set_initial_selection(Area { left: 100.0, top: 100.0, right: 900.0, bottom: 600.0 });
+        let toolbar = e.toolbar().unwrap();
+        for (button, area) in &toolbar.buttons {
+            assert!(area.left >= toolbar.panel.left && area.right <= toolbar.panel.right, "{button:?}");
+        }
+        assert_eq!(toolbar.buttons.iter().filter(|(b, _)| matches!(b, Button::Color(_))).count(), 12);
     }
 
     #[test]

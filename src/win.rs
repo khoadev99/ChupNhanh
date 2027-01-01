@@ -162,6 +162,16 @@ fn load_font(names: &[&str]) -> Option<FontVec> {
     })
 }
 
+/// Chỉ đọc file font từ đĩa khi người dùng đổi font trong Cài đặt.
+fn ensure_text_font(font: usize) {
+    with_app(|a| {
+        if a.loaded_text_font.get() != Some(font) {
+            a.fonts.borrow_mut().text = load_font(&[FONTS[font].1]);
+            a.loaded_text_font.set(Some(font));
+        }
+    });
+}
+
 // ---------- Cấu hình ----------
 
 /// Chế độ portable: nếu cạnh file exe có `settings.txt` hoặc `portable.txt` thì dùng luôn file tại chỗ.
@@ -959,14 +969,7 @@ fn start_capture() {
             return;
         }
         let settings = settings();
-        // Chỉ đọc file font từ đĩa khi người dùng đổi font trong Cài đặt.
-        with_app(|a| {
-            if a.loaded_text_font.get() != Some(settings.font) {
-                let file = FONTS[settings.font].1;
-                a.fonts.borrow_mut().text = load_font(&[file]);
-                a.loaded_text_font.set(Some(settings.font));
-            }
-        });
+        ensure_text_font(settings.font);
         let remember = settings.remember_selection;
         let mut editor = Editor::with_settings(width as f32, height as f32, monitors, settings);
         editor.windows = windows;
@@ -1326,9 +1329,17 @@ fn perform(window: HWND, action: Action) {
 
 const SETTINGS_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
+/// Tỷ lệ vẽ cửa sổ cài đặt: theo DPI, nhưng thu lại nếu màn hình không đủ chỗ.
+unsafe fn settings_scale(dpi: u32, work: RECT) -> f32 {
+    let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe { AdjustWindowRectExForDpi(&mut frame, SETTINGS_STYLE, 0, 0, dpi) };
+    let room_w = (work.right - work.left - (frame.right - frame.left)) as f32;
+    let room_h = (work.bottom - work.top - (frame.bottom - frame.top)) as f32;
+    (dpi as f32 / 96.0).min(room_w / panel::WIDTH).min(room_h / panel::HEIGHT).max(0.5)
+}
+
 /// Trả về (rộng, cao) phần bên trong và (rộng, cao) cả cửa sổ.
-unsafe fn settings_size(dpi: u32) -> (i32, i32, i32, i32) {
-    let scale = dpi as f32 / 96.0;
+unsafe fn settings_size(dpi: u32, scale: f32) -> (i32, i32, i32, i32) {
     let width = (panel::WIDTH * scale).round() as i32;
     let height = (panel::HEIGHT * scale).round() as i32;
     let mut r = RECT { left: 0, top: 0, right: width, bottom: height };
@@ -1724,8 +1735,9 @@ fn open_settings() {
         let (mut dpi, mut unused) = (96u32, 96u32);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
 
-        let (width, height, outer_width, outer_height) = settings_size(dpi);
         let work = info.rcWork;
+        let scale = settings_scale(dpi, work);
+        let (width, height, outer_width, outer_height) = settings_size(dpi, scale);
         let x = (work.left + work.right - outer_width) / 2;
         let y = ((work.top + work.bottom - outer_height) / 2).max(work.top);
         let Some(frame) = Pixmap::new(width as u32, height as u32) else { return };
@@ -1757,7 +1769,7 @@ fn open_settings() {
             window,
             panel,
             frame,
-            scale: dpi as f32 / 96.0,
+            scale,
             icon,
         };
         PREFERENCES.with(|p| *p.borrow_mut() = Some(state));
@@ -1885,6 +1897,7 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
             WM_PAINT => {
                 let mut paint_struct: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(window, &mut paint_struct);
+                ensure_text_font(settings().font);
                 with_preferences(|p| {
                     with_app(|app| {
                         SETTINGS.with(|s| {
@@ -1900,6 +1913,9 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 let at = point_from(lparam);
                 let changed = with_preferences(|p| {
                     let point = Point { x: at.x / p.scale, y: at.y / p.scale };
+                    if p.panel.dragging.is_some() {
+                        return SETTINGS.with(|s| p.panel.drag_to(&mut s.borrow_mut(), point));
+                    }
                     let hover = SETTINGS.with(|s| p.panel.hit_at(&s.borrow(), point));
                     std::mem::replace(&mut p.panel.hover, hover) != hover
                 });
@@ -1934,6 +1950,9 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 SetCapture(window);
                 let changed = with_preferences(|p| {
                     let point = Point { x: at.x / p.scale, y: at.y / p.scale };
+                    if SETTINGS.with(|s| p.panel.press(&mut s.borrow_mut(), point)) {
+                        return true;
+                    }
                     let hit = SETTINGS.with(|s| p.panel.hit_at(&s.borrow(), point));
                     std::mem::replace(&mut p.panel.pressed, hit) != hit
                 });
@@ -1942,14 +1961,32 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 }
             }
             WM_LBUTTONUP => {
-                with_preferences(|p| p.panel.pressed = None);
+                let dragged = with_preferences(|p| {
+                    p.panel.pressed = None;
+                    p.panel.release()
+                });
                 ReleaseCapture();
-                settings_click(window, point_from(lparam));
+                // Kéo thanh trượt chỉ lưu một lần lúc thả chuột.
+                if dragged == Some(true) {
+                    settings_changed(window);
+                } else {
+                    settings_click(window, point_from(lparam));
+                }
             }
             WM_CAPTURECHANGED => {
+                if with_preferences(|p| p.panel.release()) == Some(true) {
+                    settings_changed(window);
+                }
                 let changed = with_preferences(|p| p.panel.pressed.take().is_some());
                 if changed == Some(true) {
                     redraw(window);
+                }
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let changed = with_preferences(|p| SETTINGS.with(|s| p.panel.wheel(&mut s.borrow_mut(), delta)));
+                if changed == Some(true) {
+                    settings_changed(window);
                 }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1977,11 +2014,15 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
             WM_DPICHANGED => {
                 let dpi = (wparam & 0xFFFF) as u32;
                 let suggested = *(lparam as *const RECT);
-                let (width, height, outer_width, outer_height) = settings_size(dpi);
+                let mut info: MONITORINFO = zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as u32;
+                GetMonitorInfoW(MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST), &mut info);
+                let scale = settings_scale(dpi, info.rcWork);
+                let (width, height, outer_width, outer_height) = settings_size(dpi, scale);
                 with_preferences(|p| {
                     if let Some(frame) = Pixmap::new(width as u32, height as u32) {
                         p.frame = frame;
-                        p.scale = dpi as f32 / 96.0;
+                        p.scale = scale;
                     }
                 });
                 SetWindowPos(window, null_mut(), suggested.left, suggested.top, outer_width, outer_height, SWP_NOZORDER | SWP_NOACTIVATE);
