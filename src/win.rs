@@ -8,9 +8,10 @@ use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::FontVec;
+use chupnhanh::library;
 use chupnhanh::editor::{Action, Area, Cursor, Editor, Key, Monitor, Point, TextKey};
 use chupnhanh::paint::{Fonts, circle, color, color_rgb, fill, fill_area};
-use chupnhanh::panel::{self, CaptureSupport, ColorTarget, Panel, Request, Slot};
+use chupnhanh::panel::{self, CaptureSupport, ColorTarget, Panel, Request, Slot, Tab};
 use chupnhanh::render;
 use chupnhanh::settings::*;
 use chupnhanh::settings::{VK_DELETE, VK_ESCAPE};
@@ -160,6 +161,16 @@ fn load_font(names: &[&str]) -> Option<FontVec> {
         let data = std::fs::read(format!("{windows}\\Fonts\\{name}")).ok()?;
         FontVec::try_from_vec(data).ok()
     })
+}
+
+/// Chỉ đọc file font từ đĩa khi người dùng đổi font trong Cài đặt.
+fn ensure_text_font(font: usize) {
+    with_app(|a| {
+        if a.loaded_text_font.get() != Some(font) {
+            a.fonts.borrow_mut().text = load_font(&[FONTS[font].1]);
+            a.loaded_text_font.set(Some(font));
+        }
+    });
 }
 
 // ---------- Cấu hình ----------
@@ -959,14 +970,7 @@ fn start_capture() {
             return;
         }
         let settings = settings();
-        // Chỉ đọc file font từ đĩa khi người dùng đổi font trong Cài đặt.
-        with_app(|a| {
-            if a.loaded_text_font.get() != Some(settings.font) {
-                let file = FONTS[settings.font].1;
-                a.fonts.borrow_mut().text = load_font(&[file]);
-                a.loaded_text_font.set(Some(settings.font));
-            }
-        });
+        ensure_text_font(settings.font);
         let remember = settings.remember_selection;
         let mut editor = Editor::with_settings(width as f32, height as f32, monitors, settings);
         editor.windows = windows;
@@ -1229,24 +1233,33 @@ fn export() -> Option<Pixmap> {
     with_session(|s| with_app(|app| render::export(&s.editor, &s.background, &app.fonts.borrow())))??
 }
 
-fn file_name() -> String {
-    let now = unsafe {
+fn local_time() -> SYSTEMTIME {
+    unsafe {
         let mut now = zeroed();
         GetLocalTime(&mut now);
         now
-    };
+    }
+}
+
+fn file_name() -> String {
+    file_name_at(&local_time())
+}
+
+fn file_name_at(now: &SYSTEMTIME) -> String {
     format!(
         "anh-chup_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png",
         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
     )
 }
 
-/// Ghi vào thư mục lưu nhanh, không đè file trùng tên.
+/// Ghi vào thư mục con theo tháng trong thư mục lưu nhanh, không đè file trùng tên.
 fn save_to_folder(folder: &str, image: &Pixmap) -> Result<PathBuf, String> {
     let bytes = encode_png(image)?;
-    let folder = PathBuf::from(folder);
+    // Một lần đọc giờ cho cả tên thư mục và tên file, để không lệch nhau lúc giao tháng.
+    let now = local_time();
+    let folder = PathBuf::from(folder).join(library::month_folder(now.wYear, now.wMonth));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let name = file_name();
+    let name = file_name_at(&now);
     let mut path = folder.join(&name);
     let mut number = 2;
     while path.exists() {
@@ -1326,9 +1339,17 @@ fn perform(window: HWND, action: Action) {
 
 const SETTINGS_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
+/// Tỷ lệ vẽ cửa sổ cài đặt: theo DPI, nhưng thu lại nếu màn hình không đủ chỗ.
+unsafe fn settings_scale(dpi: u32, work: RECT) -> f32 {
+    let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe { AdjustWindowRectExForDpi(&mut frame, SETTINGS_STYLE, 0, 0, dpi) };
+    let room_w = (work.right - work.left - (frame.right - frame.left)) as f32;
+    let room_h = (work.bottom - work.top - (frame.bottom - frame.top)) as f32;
+    (dpi as f32 / 96.0).min(room_w / panel::WIDTH).min(room_h / panel::HEIGHT).max(0.5)
+}
+
 /// Trả về (rộng, cao) phần bên trong và (rộng, cao) cả cửa sổ.
-unsafe fn settings_size(dpi: u32) -> (i32, i32, i32, i32) {
-    let scale = dpi as f32 / 96.0;
+unsafe fn settings_size(dpi: u32, scale: f32) -> (i32, i32, i32, i32) {
     let width = (panel::WIDTH * scale).round() as i32;
     let height = (panel::HEIGHT * scale).round() as i32;
     let mut r = RECT { left: 0, top: 0, right: width, bottom: height };
@@ -1724,8 +1745,9 @@ fn open_settings() {
         let (mut dpi, mut unused) = (96u32, 96u32);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
 
-        let (width, height, outer_width, outer_height) = settings_size(dpi);
         let work = info.rcWork;
+        let scale = settings_scale(dpi, work);
+        let (width, height, outer_width, outer_height) = settings_size(dpi, scale);
         let x = (work.left + work.right - outer_width) / 2;
         let y = ((work.top + work.bottom - outer_height) / 2).max(work.top);
         let Some(frame) = Pixmap::new(width as u32, height as u32) else { return };
@@ -1757,7 +1779,7 @@ fn open_settings() {
             window,
             panel,
             frame,
-            scale: dpi as f32 / 96.0,
+            scale,
             icon,
         };
         PREFERENCES.with(|p| *p.borrow_mut() = Some(state));
@@ -1788,6 +1810,40 @@ fn sync_hotkeys() {
     }
 }
 
+/// Đọc lại ảnh đã lưu khi đang ở tab "Lưu ảnh".
+fn refresh_library() {
+    let folder = settings().save_folder;
+    with_preferences(|p| {
+        if p.panel.tab == Tab::Library {
+            p.panel.refresh_library(&folder);
+        }
+    });
+}
+
+unsafe fn shell_open(owner: HWND, path: &str) {
+    unsafe {
+        let result = ShellExecuteW(owner, wide("open").as_ptr(), wide(path).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        if result as usize <= 32 {
+            message_box(owner, &format!("Không mở được: {path}"));
+        }
+    }
+}
+
+/// Chuột phải lên ảnh thu nhỏ: chép ảnh gốc vào clipboard.
+fn settings_copy_image(window: HWND, at: Point) {
+    let path = with_preferences(|p| {
+        let point = Point { x: at.x / p.scale, y: at.y / p.scale };
+        SETTINGS.with(|s| p.panel.image_at(&s.borrow(), point))
+    })
+    .flatten();
+    let Some(path) = path else { return };
+    let owner = with_app(|a| a.main).unwrap_or(window);
+    let copied = library::load(&path).is_some_and(|image| unsafe { copy_to_clipboard(owner, &image) });
+    let message = if copied { "Đã chép ảnh vào clipboard." } else { "Không chép được ảnh này." };
+    with_preferences(|p| p.panel.message = message.into());
+    redraw(window);
+}
+
 fn settings_changed(window: HWND) {
     if let Err(e) = save_settings() {
         with_preferences(|p| p.panel.message = format!("Không lưu được cấu hình: {e}"));
@@ -1797,6 +1853,7 @@ fn settings_changed(window: HWND) {
     with_preferences(|p| p.panel.system_dark = sys_dark);
     unsafe { apply_window_theme(window, dark) };
     update_tray_icon();
+    refresh_library();
     redraw(window);
 }
 
@@ -1813,7 +1870,13 @@ fn settings_click(window: HWND, at: Point) {
         })
     });
     match request.unwrap_or(Request::None) {
-        Request::None => redraw(window),
+        Request::None => {
+            // Đổi tab hoặc lật trang thư viện.
+            refresh_library();
+            redraw(window);
+        }
+        Request::OpenFolder => unsafe { shell_open(window, &settings().save_folder) },
+        Request::OpenImage(path) => unsafe { shell_open(window, &path.to_string_lossy()) },
         Request::Changed => settings_changed(window),
         Request::PickColor(target) => {
             if let Some(c) = unsafe { choose_color(window, target) } {
@@ -1885,6 +1948,7 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
             WM_PAINT => {
                 let mut paint_struct: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(window, &mut paint_struct);
+                ensure_text_font(settings().font);
                 with_preferences(|p| {
                     with_app(|app| {
                         SETTINGS.with(|s| {
@@ -1900,6 +1964,9 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 let at = point_from(lparam);
                 let changed = with_preferences(|p| {
                     let point = Point { x: at.x / p.scale, y: at.y / p.scale };
+                    if p.panel.dragging.is_some() {
+                        return SETTINGS.with(|s| p.panel.drag_to(&mut s.borrow_mut(), point));
+                    }
                     let hover = SETTINGS.with(|s| p.panel.hit_at(&s.borrow(), point));
                     std::mem::replace(&mut p.panel.hover, hover) != hover
                 });
@@ -1934,6 +2001,9 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 SetCapture(window);
                 let changed = with_preferences(|p| {
                     let point = Point { x: at.x / p.scale, y: at.y / p.scale };
+                    if SETTINGS.with(|s| p.panel.press(&mut s.borrow_mut(), point)) {
+                        return true;
+                    }
                     let hit = SETTINGS.with(|s| p.panel.hit_at(&s.borrow(), point));
                     std::mem::replace(&mut p.panel.pressed, hit) != hit
                 });
@@ -1942,14 +2012,39 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 }
             }
             WM_LBUTTONUP => {
-                with_preferences(|p| p.panel.pressed = None);
+                let dragged = with_preferences(|p| {
+                    p.panel.pressed = None;
+                    p.panel.release()
+                });
                 ReleaseCapture();
-                settings_click(window, point_from(lparam));
+                // Kéo thanh trượt chỉ lưu một lần lúc thả chuột.
+                if dragged == Some(true) {
+                    settings_changed(window);
+                } else {
+                    settings_click(window, point_from(lparam));
+                }
+            }
+            WM_RBUTTONUP => settings_copy_image(window, point_from(lparam)),
+            // Quay lại cửa sổ thì cập nhật ảnh vừa chụp.
+            WM_ACTIVATE if (wparam & 0xFFFF) != 0 => {
+                refresh_library();
+                redraw(window);
+                return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_CAPTURECHANGED => {
+                if with_preferences(|p| p.panel.release()) == Some(true) {
+                    settings_changed(window);
+                }
                 let changed = with_preferences(|p| p.panel.pressed.take().is_some());
                 if changed == Some(true) {
                     redraw(window);
+                }
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let changed = with_preferences(|p| SETTINGS.with(|s| p.panel.wheel(&mut s.borrow_mut(), delta)));
+                if changed == Some(true) {
+                    settings_changed(window);
                 }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1977,11 +2072,15 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
             WM_DPICHANGED => {
                 let dpi = (wparam & 0xFFFF) as u32;
                 let suggested = *(lparam as *const RECT);
-                let (width, height, outer_width, outer_height) = settings_size(dpi);
+                let mut info: MONITORINFO = zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as u32;
+                GetMonitorInfoW(MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST), &mut info);
+                let scale = settings_scale(dpi, info.rcWork);
+                let (width, height, outer_width, outer_height) = settings_size(dpi, scale);
                 with_preferences(|p| {
                     if let Some(frame) = Pixmap::new(width as u32, height as u32) {
                         p.frame = frame;
-                        p.scale = dpi as f32 / 96.0;
+                        p.scale = scale;
                     }
                 });
                 SetWindowPos(window, null_mut(), suggested.left, suggested.top, outer_width, outer_height, SWP_NOZORDER | SWP_NOACTIVATE);

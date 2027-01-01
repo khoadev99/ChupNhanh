@@ -116,6 +116,23 @@ fn render_tabs(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
         save_bgra_png(&mut image, &format!("{prefix}.{suffix}.tab{i}.png"));
     }
 
+    // Thư viện ảnh với vài ảnh mẫu.
+    let folder = std::env::temp_dir().join("chupnhanh-preview");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("2027-01")).unwrap();
+    for i in 0..10u8 {
+        let mut shot = Pixmap::new(640, if i % 3 == 0 { 640 } else { 360 }).unwrap();
+        shot.fill(tiny_skia::Color::from_rgba8(40 + i * 20, 110, 220 - i * 18, 255));
+        shot.save_png(folder.join(format!("2027-01/anh-chup_2027-01-01_15-0{i}-00.png"))).unwrap();
+    }
+    let library = Settings { save_folder: folder.to_string_lossy().into_owned(), ..settings.clone() };
+    panel.tab = Tab::Library;
+    panel.refresh_library(&library.save_folder);
+    let mut image = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+    let shown = Settings { save_folder: "C:\\Users\\Ban\\Pictures\\Chup".into(), ..library };
+    panel.render(&mut image, &shown, fonts, 1.0);
+    save_bgra_png(&mut image, &format!("{prefix}.{suffix}.tab4.png"));
+
     panel.tab = Tab::General;
     panel.message.clear();
     panel.update = UpdateState::Available(ReleaseInfo {

@@ -1,15 +1,26 @@
 //! Giao diện cửa sổ cài đặt: hệ thống màu WCAG AA (60-30-10), lưới 4px/8px, phân cấp chữ 3 bậc & tương tác đầy đủ.
 
-use tiny_skia::Pixmap;
+use std::path::PathBuf;
 
-use crate::editor::{Area, Point};
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+
+use crate::library::{self, PAGE, Saved};
+use crate::editor::{Annotation, Area, Look, Point, Shape};
 use crate::paint::{self, Fonts, color_rgb, fill, fill_area, polyline, stroke};
-use crate::render::{contrast, draw_tool_icon, rounded};
+use crate::render::{self, contrast, draw_tool_icon, rounded};
 use crate::settings::*;
 use crate::update::{CURRENT_VERSION, UpdateState};
 
-pub const WIDTH: f32 = 720.0;
-pub const HEIGHT: f32 = 600.0;
+pub const WIDTH: f32 = 920.0;
+pub const HEIGHT: f32 = 660.0;
+
+// Cỡ chữ (đơn vị px ở DPI 100%).
+const TEXT: f32 = 15.0;
+const TITLE: f32 = 16.0;
+const NOTE: f32 = 13.0;
+/// Bán kính núm kéo của thanh trượt.
+const KNOB: f32 = 9.0;
+const FOOTER: f32 = HEIGHT - 64.0;
 
 /// Màu nền chính của cửa sổ cài đặt (dùng chung với thanh tiêu đề Windows 11).
 pub fn window_bg(dark: bool) -> Rgb {
@@ -22,6 +33,7 @@ pub enum Tab {
     Appearance,
     Shortcuts,
     General,
+    Library,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +61,66 @@ pub enum CaptureSupport {
     Blocked,
 }
 
+/// Các giá trị chỉnh bằng thanh trượt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SliderId {
+    Dim,
+    LineWidth(usize),
+    TextSize(usize),
+    ToolWidth(Tool),
+    CommonWidth,
+}
+
+impl SliderId {
+    /// (nhỏ nhất, lớn nhất, bước).
+    pub fn range(self) -> (u32, u32, u32) {
+        match self {
+            SliderId::Dim => (0, DIM_MAX, DIM_STEP),
+            SliderId::LineWidth(_) => (LINE_WIDTH_RANGE.0, LINE_WIDTH_RANGE.1, 1),
+            SliderId::TextSize(_) => (TEXT_SIZE_RANGE.0, TEXT_SIZE_RANGE.1, 1),
+            SliderId::ToolWidth(_) | SliderId::CommonWidth => (0, 2, 1),
+        }
+    }
+
+    pub fn get(self, s: &Settings) -> u32 {
+        match self {
+            SliderId::Dim => s.dim,
+            SliderId::LineWidth(i) => s.line_widths[i],
+            SliderId::TextSize(i) => s.text_sizes[i],
+            SliderId::ToolWidth(tool) => s.tools[tool.index()].width as u32,
+            SliderId::CommonWidth => s.common_width as u32,
+        }
+    }
+
+    /// Gán giá trị (kẹp vào khoảng cho phép); trả về true nếu có thay đổi.
+    pub fn set(self, s: &mut Settings, value: u32) -> bool {
+        let (low, high, _) = self.range();
+        let value = value.clamp(low, high);
+        let changed = self.get(s) != value;
+        match self {
+            SliderId::Dim => s.dim = value,
+            SliderId::LineWidth(i) => s.line_widths[i] = value,
+            SliderId::TextSize(i) => s.text_sizes[i] = value,
+            SliderId::ToolWidth(tool) => s.tools[tool.index()].width = value as usize,
+            SliderId::CommonWidth => s.common_width = value as usize,
+        }
+        changed
+    }
+
+    /// Giá trị (đã làm tròn theo bước) tại hoành độ `x` của thanh trượt `a`.
+    pub fn value_at(self, a: Area, x: f32) -> u32 {
+        let (low, high, step) = self.range();
+        let ratio = ((x - a.left - KNOB) / (a.width() - 2.0 * KNOB)).clamp(0.0, 1.0);
+        let steps = (ratio * (high - low) as f32 / step as f32).round() as u32;
+        (low + steps * step).min(high)
+    }
+
+    fn ratio(self, s: &Settings) -> f32 {
+        let (low, high, _) = self.range();
+        (self.get(s).saturating_sub(low)) as f32 / (high - low) as f32
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     Tab(Tab),
@@ -56,14 +128,11 @@ pub enum Hit {
     Theme(Theme),
     AccentPreset(Rgb),
     Color(ColorTarget),
-    ToolWidth(Tool, usize),
-    CommonWidth(usize),
+    Slide(SliderId),
+    AddColor,
+    RemoveColor(usize),
     ToolStyle(Tool, usize),
     Separate,
-    Dim(i32),
-    DimSet(u32),
-    LineWidth(usize, i32),
-    TextSize(usize, i32),
     Font(usize),
     Record(Slot),
     UseWinShiftS,
@@ -71,6 +140,10 @@ pub enum Hit {
     DefaultTool(Tool),
     ChooseFolder,
     ClearFolder,
+    OpenFolder,
+    /// Ảnh thứ mấy trên trang đang xem.
+    Image(usize),
+    Page(i32),
     SaveOnCopy,
     AutoCopy,
     RememberSelection,
@@ -82,12 +155,14 @@ pub enum Hit {
 }
 
 /// Việc cần lớp hệ điều hành làm sau một cú bấm.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     None,
     Changed,
     PickColor(ColorTarget),
     ChooseFolder,
+    OpenFolder,
+    OpenImage(PathBuf),
     ToggleAutostart,
     CheckUpdate,
     InstallUpdate,
@@ -195,16 +270,43 @@ enum Kind {
     ToolIcon(Tool),
     Swatch { color: Rgb, selected: bool },
     Segment { text: String, selected: bool },
+    /// Nút chọn kiểu: hình minh hoạ vẽ bằng đúng bộ vẽ của app, kèm tên.
+    StyleOption { tool: Tool, style: usize, selected: bool },
+    Preview(Preview),
+    /// Ô ảnh đã lưu, đánh số trong trang.
+    Thumbnail(usize),
     Button(&'static str),
     PrimaryButton(&'static str),
     DisabledButton(&'static str),
     Toggle { text: &'static str, checked: bool, disabled: bool },
     Field { text: String, active: bool },
-    Slider { ratio: f32, knob: bool },
-    HitZone,
+    Slider { ratio: f32, knob: bool, stops: u32 },
     Banner(String),
     HexLabel(Rgb),
     Rule,
+}
+
+/// Ô xem trước kết quả.
+#[derive(Clone, Copy)]
+enum Preview {
+    Tool { tool: Tool, look: Look },
+    LineWidth(u32),
+    TextSize(u32),
+    Dim(u32),
+}
+
+struct Thumb {
+    saved: Saved,
+    /// None: file hỏng hoặc quá lớn.
+    image: Option<Pixmap>,
+}
+
+/// Thư viện ảnh của thư mục lưu nhanh.
+#[derive(Default)]
+struct Gallery {
+    files: Vec<Saved>,
+    page: usize,
+    thumbs: Vec<Thumb>,
 }
 
 pub struct Widget {
@@ -221,7 +323,9 @@ pub struct Panel {
     pub system_dark: bool,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
+    pub dragging: Option<SliderId>,
     pub update: UpdateState,
+    gallery: Gallery,
 }
 
 fn area(x: f32, y: f32, width: f32, height: f32) -> Area {
@@ -243,37 +347,45 @@ impl Builder {
     fn rule(&mut self, x: f32, y: f32, w: f32) {
         self.add(x, y, w, 1.0, None, Kind::Rule);
     }
+    fn text_widget(&mut self, x: f32, y: f32, w: f32, h: f32, text: impl Into<String>, bold: bool, muted: bool, error: bool, size: f32) {
+        self.add(x, y, w, h, None, Kind::Label { text: text.into(), bold, muted, error, size });
+    }
     fn label(&mut self, x: f32, y: f32, text: impl Into<String>) {
-        self.add(x, y, 0.0, 28.0, None, Kind::Label { text: text.into(), bold: false, muted: false, error: false, size: 13.0 });
+        self.text_widget(x, y, 0.0, 32.0, text, false, false, false, TEXT);
     }
     fn title(&mut self, x: f32, y: f32, text: impl Into<String>) {
-        self.add(x, y, 0.0, 24.0, None, Kind::Label { text: text.into(), bold: true, muted: false, error: false, size: 14.0 });
+        self.text_widget(x, y, 0.0, 28.0, text, true, false, false, TITLE);
     }
     fn note(&mut self, x: f32, y: f32, text: impl Into<String>) {
-        self.add(x, y, 0.0, 24.0, None, Kind::Label { text: text.into(), bold: false, muted: true, error: false, size: 11.5 });
+        self.text_widget(x, y, 0.0, 24.0, text, false, true, false, NOTE);
     }
     fn title_w(&mut self, x: f32, y: f32, w: f32, text: impl Into<String>) {
-        self.add(x, y, w, 24.0, None, Kind::Label { text: text.into(), bold: true, muted: false, error: false, size: 14.0 });
+        self.text_widget(x, y, w, 28.0, text, true, false, false, TITLE);
     }
     fn note_w(&mut self, x: f32, y: f32, w: f32, text: impl Into<String>) {
-        self.add(x, y, w, 24.0, None, Kind::Label { text: text.into(), bold: false, muted: true, error: false, size: 11.5 });
+        self.text_widget(x, y, w, 24.0, text, false, true, false, NOTE);
     }
     fn error_w(&mut self, x: f32, y: f32, w: f32, text: impl Into<String>) {
-        self.add(x, y, w, 24.0, None, Kind::Label { text: text.into(), bold: true, muted: false, error: true, size: 11.5 });
+        self.text_widget(x, y, w, 24.0, text, true, false, true, NOTE);
     }
     fn segment(&mut self, x: f32, y: f32, w: f32, text: impl Into<String>, selected: bool, hit: Hit) {
-        self.add(x, y, w, 28.0, Some(hit), Kind::Segment { text: text.into(), selected });
+        self.add(x, y, w, 32.0, Some(hit), Kind::Segment { text: text.into(), selected });
+    }
+    fn slider(&mut self, x: f32, y: f32, w: f32, id: SliderId, s: &Settings) {
+        let (low, high, step) = id.range();
+        let count = (high - low) / step + 1;
+        // Chỉ vẽ vạch nấc khi số nấc đủ thưa để nhìn được.
+        let stops = if count <= 20 { count } else { 0 };
+        self.add(x, y, w, 32.0, Some(Hit::Slide(id)), Kind::Slider { ratio: id.ratio(s), knob: true, stops });
+    }
+    fn preview(&mut self, x: f32, y: f32, w: f32, h: f32, preview: Preview) {
+        self.add(x, y, w, h, None, Kind::Preview(preview));
     }
     fn swatch(&mut self, x: f32, y: f32, c: Rgb, selected: bool, hit: Hit) {
-        self.add(x, y, 28.0, 28.0, Some(hit), Kind::Swatch { color: c, selected });
+        self.add(x, y, 32.0, 32.0, Some(hit), Kind::Swatch { color: c, selected });
     }
     fn toggle(&mut self, x: f32, y: f32, w: f32, text: &'static str, checked: bool, disabled: bool, hit: Hit) {
-        self.add(x, y, w, 28.0, Some(hit), Kind::Toggle { text, checked, disabled });
-    }
-    fn stepper(&mut self, x: f32, y: f32, value: String, minus: Hit, plus: Hit) {
-        self.add(x, y, 28.0, 28.0, Some(minus), Kind::Button("−"));
-        self.add(x + 32.0, y, 48.0, 28.0, None, Kind::Segment { text: value, selected: false });
-        self.add(x + 84.0, y, 28.0, 28.0, Some(plus), Kind::Button("+"));
+        self.add(x, y, w, 32.0, Some(hit), Kind::Toggle { text, checked, disabled });
     }
 }
 
@@ -291,7 +403,9 @@ impl Panel {
             system_dark,
             hover: None,
             pressed: None,
+            dragging: None,
             update: UpdateState::Idle,
+            gallery: Gallery::default(),
         }
     }
 
@@ -310,12 +424,13 @@ impl Panel {
             (Tab::Appearance, "Giao diện"),
             (Tab::Shortcuts, "Phím tắt"),
             (Tab::General, "Chung"),
+            (Tab::Library, "Lưu ảnh"),
         ];
         for (i, (tab, text)) in tabs.into_iter().enumerate() {
             let selected = tab == self.tab;
-            b.add(16.0 + i as f32 * 124.0, 4.0, 120.0, 52.0, Some(Hit::Tab(tab)), Kind::Tab { text, selected });
+            b.add(16.0 + i as f32 * 140.0, 4.0, 136.0, 52.0, Some(Hit::Tab(tab)), Kind::Tab { text, selected });
         }
-        b.add(612.0, 12.0, 92.0, 32.0, Some(Hit::ToggleDark), Kind::ThemeToggle { dark });
+        b.add(800.0, 12.0, 104.0, 32.0, Some(Hit::ToggleDark), Kind::ThemeToggle { dark });
         b.rule(0.0, 55.0, WIDTH);
 
         match self.tab {
@@ -323,135 +438,139 @@ impl Panel {
             Tab::Appearance => Self::appearance(&mut b, s),
             Tab::Shortcuts => self.shortcuts(&mut b, s),
             Tab::General => self.general(&mut b, s),
+            Tab::Library => self.library(&mut b, s),
         }
 
-        // Thanh chân trang (y = 536..600, h = 64px).
-        b.add(0.0, 536.0, WIDTH, HEIGHT - 536.0, None, Kind::Bar);
-        b.rule(0.0, 536.0, WIDTH);
-        b.note(16.0, 556.0, "Tự động lưu · Áp dụng ngay");
-        if self.tab != Tab::General {
-            b.add(344.0, 552.0, 152.0, 32.0, Some(Hit::Reset), Kind::Button("Khôi phục mặc định"));
+        // Thanh chân trang (h = 64px).
+        b.add(0.0, FOOTER, WIDTH, HEIGHT - FOOTER, None, Kind::Bar);
+        b.rule(0.0, FOOTER, WIDTH);
+        b.note(16.0, FOOTER + 20.0, "Tự động lưu · Áp dụng ngay");
+        if !matches!(self.tab, Tab::General | Tab::Library) {
+            b.add(492.0, FOOTER + 14.0, 200.0, 36.0, Some(Hit::Reset), Kind::Button("Khôi phục mặc định"));
         }
-        b.add(504.0, 552.0, 112.0, 32.0, Some(Hit::CaptureNow), Kind::PrimaryButton("Chụp ngay"));
-        b.add(624.0, 552.0, 80.0, 32.0, Some(Hit::Close), Kind::Button("Đóng"));
+        b.add(700.0, FOOTER + 14.0, 116.0, 36.0, Some(Hit::CaptureNow), Kind::PrimaryButton("Chụp ngay"));
+        b.add(824.0, FOOTER + 14.0, 80.0, 36.0, Some(Hit::Close), Kind::Button("Đóng"));
         b.0
     }
 
     fn tools(b: &mut Builder, s: &Settings) {
         let separate = s.separate_tool_colors;
-        b.card(16.0, 64.0, 688.0, 380.0);
+        b.card(16.0, 64.0, 888.0, 482.0);
         b.title(32.0, 72.0, "Công cụ");
         if separate {
-            b.title(168.0, 72.0, "Màu");
-            b.title(208.0, 72.0, "Độ dày / cỡ");
+            b.title(196.0, 72.0, "Màu");
+            b.title(244.0, 72.0, "Độ dày / cỡ");
         }
-        b.title(380.0, 72.0, "Kiểu");
-        b.rule(32.0, 100.0, 656.0);
+        b.title(460.0, 72.0, "Kiểu");
+        b.title(756.0, 72.0, "Xem trước");
+        b.rule(32.0, 102.0, 856.0);
 
         for (row, tool) in Tool::ALL.into_iter().skip(1).enumerate() {
-            let y = 108.0 + row as f32 * 36.0;
+            let y = 108.0 + row as f32 * 48.0;
             if row % 2 == 0 {
-                b.row_bg(24.0, y - 2.0, 672.0, 32.0);
+                b.row_bg(24.0, y, 872.0, 46.0);
             }
             let setting = s.tools[tool.index()];
-            b.add(32.0, y + 4.0, 20.0, 20.0, None, Kind::ToolIcon(tool));
-            b.label(60.0, y, tool.name());
+            let level = if separate { setting.width } else { s.common_width };
+            let color = if separate { setting.color } else { s.common_color };
+            b.add(32.0, y + 13.0, 20.0, 20.0, None, Kind::ToolIcon(tool));
+            b.label(60.0, y + 7.0, tool.name());
             // "Làm mờ" chỉ dùng màu khi che đặc.
             let has_color = tool != Tool::Pixelate || setting.style == 1;
             if separate {
                 if has_color {
-                    b.swatch(168.0, y, setting.color, false, Hit::Color(ColorTarget::Tool(tool)));
+                    b.swatch(196.0, y + 7.0, setting.color, false, Hit::Color(ColorTarget::Tool(tool)));
                 }
-                let names = match tool {
-                    Tool::Text | Tool::Number | Tool::Pixelate => ["Nhỏ", "Vừa", "Lớn"],
-                    _ => ["Mảnh", "Vừa", "Đậm"],
-                };
-                for (i, name) in names.into_iter().enumerate() {
-                    b.segment(208.0 + i as f32 * 54.0, y, 50.0, name, setting.width == i, Hit::ToolWidth(tool, i));
-                }
+                b.slider(240.0, y + 7.0, 144.0, SliderId::ToolWidth(tool), s);
+                b.label(394.0, y + 7.0, level_name(tool, level));
             }
-            let styles = tool.styles();
-            if styles.len() == 4 {
-                let widths = [60.0, 56.0, 78.0, 96.0];
-                let mut x = 380.0;
-                for (i, (name, w)) in styles.iter().zip(widths).enumerate() {
-                    b.segment(x, y, w, *name, setting.style == i, Hit::ToolStyle(tool, i));
-                    x += w + 6.0;
-                }
-            } else {
-                for (i, name) in styles.iter().enumerate() {
-                    b.segment(380.0 + i as f32 * 88.0, y, 84.0, *name, setting.style == i, Hit::ToolStyle(tool, i));
-                }
+            for (i, _) in tool.styles().iter().enumerate() {
+                b.add(460.0 + i as f32 * 72.0, y + 1.0, 68.0, 44.0, Some(Hit::ToolStyle(tool, i)),
+                    Kind::StyleOption { tool, style: i, selected: setting.style == i });
             }
+            let look = Look {
+                color,
+                level,
+                line: s.line_widths[level] as f32,
+                text_size: s.text_sizes[level] as f32,
+                style: setting.style,
+            };
+            b.preview(752.0, y + 2.0, 140.0, 42.0, Preview::Tool { tool, look });
         }
 
-        b.card(16.0, 456.0, 688.0, 68.0);
+        b.card(16.0, 552.0, 888.0, 40.0);
         if separate {
-            b.toggle(32.0, 476.0, 360.0, "Mỗi công cụ dùng màu & độ dày riêng", true, false, Hit::Separate);
+            b.toggle(32.0, 556.0, 420.0, "Mỗi công cụ dùng màu & độ dày riêng", true, false, Hit::Separate);
         } else {
-            b.toggle(32.0, 476.0, 224.0, "Màu & độ dày riêng", false, false, Hit::Separate);
-            b.label(312.0, 476.0, "Dùng chung");
-            b.swatch(408.0, 476.0, s.common_color, false, Hit::Color(ColorTarget::Common));
-            for (i, name) in ["Mảnh", "Vừa", "Đậm"].into_iter().enumerate() {
-                b.segment(452.0 + i as f32 * 72.0, 476.0, 68.0, name, s.common_width == i, Hit::CommonWidth(i));
-            }
+            b.toggle(32.0, 556.0, 240.0, "Màu & độ dày riêng", false, false, Hit::Separate);
+            b.label(320.0, 556.0, "Dùng chung:");
+            b.swatch(420.0, 556.0, s.common_color, false, Hit::Color(ColorTarget::Common));
+            b.slider(468.0, 556.0, 200.0, SliderId::CommonWidth, s);
+            b.label(680.0, 556.0, level_name(Tool::Pen, s.common_width));
         }
     }
 
     fn appearance(b: &mut Builder, s: &Settings) {
-        // Thẻ 1: Giao diện, màu nhấn, độ tối nền (kèm thanh kéo bấm trực tiếp được).
-        b.card(16.0, 64.0, 688.0, 148.0);
+        // Thẻ 1: Giao diện, màu nhấn, độ tối nền kèm ảnh xem trước.
+        b.card(16.0, 64.0, 888.0, 168.0);
         b.label(32.0, 76.0, "Chế độ giao diện");
         for (i, theme) in Theme::ALL.into_iter().enumerate() {
-            b.segment(224.0 + i as f32 * 156.0, 76.0, 150.0, theme.label(), s.theme == theme, Hit::Theme(theme));
+            b.segment(248.0 + i as f32 * 156.0, 76.0, 150.0, theme.label(), s.theme == theme, Hit::Theme(theme));
         }
 
-        b.label(32.0, 120.0, "Màu nhấn chính");
+        b.label(32.0, 128.0, "Màu nhấn chính");
         for (i, (_, preset)) in ACCENT_PRESETS.iter().enumerate() {
-            b.swatch(224.0 + i as f32 * 36.0, 120.0, *preset, s.accent == *preset, Hit::AccentPreset(*preset));
+            b.swatch(248.0 + i as f32 * 40.0, 128.0, *preset, s.accent == *preset, Hit::AccentPreset(*preset));
         }
-        b.add(412.0, 126.0, 1.0, 16.0, None, Kind::Rule);
-        b.swatch(428.0, 120.0, s.accent, false, Hit::Color(ColorTarget::Accent));
-        b.add(464.0, 120.0, 88.0, 28.0, None, Kind::HexLabel(s.accent));
-        b.note(564.0, 122.0, "Tuỳ chỉnh màu");
+        b.add(452.0, 136.0, 1.0, 16.0, None, Kind::Rule);
+        b.swatch(468.0, 128.0, s.accent, false, Hit::Color(ColorTarget::Accent));
+        b.add(508.0, 128.0, 92.0, 32.0, None, Kind::HexLabel(s.accent));
+        b.note(248.0, 162.0, "Ô cuối cùng: chọn màu tuỳ ý.");
 
-        b.label(32.0, 164.0, "Độ tối ngoài vùng chọn");
-        b.stepper(224.0, 164.0, format!("{}%", s.dim), Hit::Dim(-10), Hit::Dim(10));
-        let slider_x = 352.0;
-        let slider_w = 336.0;
-        b.add(slider_x, 168.0, slider_w, 20.0, None, Kind::Slider { ratio: s.dim as f32 / 80.0, knob: true });
-        let slice_w = slider_w / 9.0;
-        for step in 0..=8u32 {
-            b.add(slider_x + step as f32 * slice_w, 168.0, slice_w, 20.0, Some(Hit::DimSet(step * 10)), Kind::HitZone);
-        }
+        b.label(32.0, 188.0, "Độ tối ngoài vùng chọn");
+        b.slider(248.0, 188.0, 300.0, SliderId::Dim, s);
+        b.label(560.0, 188.0, format!("{}%", s.dim));
+        b.preview(664.0, 120.0, 224.0, 104.0, Preview::Dim(s.dim));
 
-        // Thẻ 2: Bảng màu 8 ô trên thanh công cụ.
-        b.card(16.0, 224.0, 688.0, 84.0);
-        b.title(32.0, 232.0, "Bảng màu nhanh trên thanh công cụ");
+        // Thẻ 2: Bảng màu trên thanh công cụ, thêm/bớt được.
+        b.card(16.0, 240.0, 888.0, 120.0);
+        b.title(32.0, 248.0, format!("Bảng màu trên thanh công cụ ({}/{PALETTE_MAX})", s.palette.len()));
+        let removable = s.palette.len() > PALETTE_MIN;
         for (i, c) in s.palette.iter().enumerate() {
-            b.swatch(32.0 + i as f32 * 40.0, 264.0, *c, false, Hit::Color(ColorTarget::Palette(i)));
+            let x = 32.0 + i as f32 * 44.0;
+            b.swatch(x, 284.0, *c, false, Hit::Color(ColorTarget::Palette(i)));
+            if removable {
+                b.add(x + 4.0, 322.0, 24.0, 24.0, Some(Hit::RemoveColor(i)), Kind::Button("×"));
+            }
         }
-        b.note(364.0, 266.0, "Bấm vào ô màu bất kỳ để đổi màu.");
+        if s.palette.len() < PALETTE_MAX {
+            b.add(32.0 + s.palette.len() as f32 * 44.0, 284.0, 32.0, 32.0, Some(Hit::AddColor), Kind::Button("+"));
+        }
+        b.note(600.0, 280.0, "Bấm ô màu để đổi màu.");
+        b.note(600.0, 302.0, "× để bớt, + để thêm.");
 
-        // Thẻ 3: Nét, chữ, font (phân nhóm bằng đường kẻ mảnh Gestalt, nhịp 4px đều nhau).
-        b.card(16.0, 320.0, 688.0, 208.0);
-        b.title(32.0, 328.0, "Độ dày nét (px)");
-        for (i, name) in ["Mảnh", "Vừa", "Đậm"].into_iter().enumerate() {
-            let x = 32.0 + i as f32 * 224.0;
-            b.label(x, 352.0, name);
-            b.stepper(x + 56.0, 352.0, s.line_widths[i].to_string(), Hit::LineWidth(i, -1), Hit::LineWidth(i, 1));
+        // Thẻ 3 và 4: ba mức nét và ba mức cỡ chữ, mỗi mức một thanh trượt kèm xem trước.
+        for (x, title) in [(16.0, "Độ dày nét (px)"), (464.0, "Cỡ chữ (px)")] {
+            b.card(x, 368.0, 440.0, 160.0);
+            b.title(x + 16.0, 376.0, title);
         }
-        b.rule(32.0, 388.0, 656.0);
-        b.title(32.0, 396.0, "Cỡ chữ (px)");
-        for (i, name) in ["Nhỏ", "Vừa", "Lớn"].into_iter().enumerate() {
-            let x = 32.0 + i as f32 * 224.0;
-            b.label(x, 420.0, name);
-            b.stepper(x + 56.0, 420.0, s.text_sizes[i].to_string(), Hit::TextSize(i, -1), Hit::TextSize(i, 1));
+        for i in 0..3 {
+            let y = 408.0 + i as f32 * 38.0;
+            b.label(32.0, y, ["Mảnh", "Vừa", "Đậm"][i]);
+            b.slider(80.0, y, 196.0, SliderId::LineWidth(i), s);
+            b.label(284.0, y, s.line_widths[i].to_string());
+            b.preview(316.0, y - 2.0, 128.0, 36.0, Preview::LineWidth(s.line_widths[i]));
+
+            b.label(480.0, y, ["Nhỏ", "Vừa", "Lớn"][i]);
+            b.slider(528.0, y, 196.0, SliderId::TextSize(i), s);
+            b.label(732.0, y, s.text_sizes[i].to_string());
+            b.preview(764.0, y - 2.0, 128.0, 36.0, Preview::TextSize(s.text_sizes[i]));
         }
-        b.rule(32.0, 456.0, 656.0);
-        b.title(32.0, 464.0, "Font của công cụ Chữ");
+
+        b.card(16.0, 536.0, 888.0, 52.0);
+        b.title(32.0, 548.0, "Font của công cụ Chữ");
         for (i, (name, _)) in FONTS.into_iter().enumerate() {
-            b.segment(32.0 + i as f32 * 166.0, 488.0, 158.0, name, s.font == i, Hit::Font(i));
+            b.segment(232.0 + i as f32 * 166.0, 546.0, 158.0, name, s.font == i, Hit::Font(i));
         }
     }
 
@@ -462,133 +581,170 @@ impl Panel {
     }
 
     fn shortcuts(&self, b: &mut Builder, s: &Settings) {
-        b.card(16.0, 64.0, 688.0, 112.0);
+        b.card(16.0, 64.0, 888.0, 128.0);
         b.title(32.0, 72.0, "Chụp màn hình (tự ưu tiên cao hơn Windows qua hook khi cần)");
         for i in 0..2 {
-            let x = 32.0 + i as f32 * 340.0;
-            b.label(x, 100.0, format!("Phím {}", i + 1));
-            self.field(b, x + 116.0, 100.0, 200.0, Slot::Capture(i), s.capture_hotkeys[i]);
+            let x = 32.0 + i as f32 * 436.0;
+            b.label(x, 108.0, format!("Phím {}", i + 1));
+            self.field(b, x + 136.0, 108.0, 260.0, Slot::Capture(i), s.capture_hotkeys[i]);
         }
         b.toggle(
             32.0,
-            138.0,
-            560.0,
+            150.0,
+            640.0,
             "Đặt Win+Shift+S làm phím chụp mặc định (ưu tiên hơn Snip & Sketch)",
             s.capture_hotkeys.contains(&Hotkey::WIN_SHIFT_S),
             false,
             Hit::UseWinShiftS,
         );
 
-        b.card(16.0, 184.0, 688.0, 272.0);
-        b.title(32.0, 192.0, "Khi đang chụp");
+        b.card(16.0, 200.0, 888.0, 300.0);
+        b.title(32.0, 208.0, "Khi đang chụp");
         for (i, command) in Command::all().into_iter().enumerate() {
-            let x = 32.0 + (i / 7) as f32 * 340.0;
-            let y = 220.0 + (i % 7) as f32 * 32.0;
+            let x = 32.0 + (i / 7) as f32 * 436.0;
+            let y = 242.0 + (i % 7) as f32 * 36.0;
             b.label(x, y, command.name());
-            self.field(b, x + 116.0, y, 200.0, Slot::Binding(command), s.bindings[command.index()]);
+            self.field(b, x + 136.0, y, 260.0, Slot::Binding(command), s.bindings[command.index()]);
         }
 
         if !self.message.is_empty() {
-            b.add(16.0, 464.0, 688.0, 32.0, None, Kind::Banner(self.message.clone()));
-            b.note(20.0, 504.0, "Bấm ô rồi nhấn tổ hợp (kể cả Win+Shift+S) · Backspace: bỏ gán · Esc: huỷ.");
+            b.add(16.0, 508.0, 888.0, 34.0, None, Kind::Banner(self.message.clone()));
+            b.note(20.0, 552.0, "Bấm ô rồi nhấn tổ hợp (kể cả Win+Shift+S) · Backspace: bỏ gán · Esc: huỷ.");
         } else {
-            b.note(20.0, 468.0, "Bấm vào ô rồi nhấn tổ hợp phím (hỗ trợ cả Win+Shift+S, PrtSc). Backspace: bỏ gán. Esc: huỷ.");
-            b.note(20.0, 496.0, "Cố định: Ctrl+A chọn hết · Lăn chuột đổi nét · Delete xoá hình · Ctrl+Enter chép ngay.");
+            b.note(20.0, 516.0, "Bấm vào ô rồi nhấn tổ hợp phím (hỗ trợ cả Win+Shift+S, PrtSc). Backspace: bỏ gán. Esc: huỷ.");
+            b.note(20.0, 546.0, "Cố định: Ctrl+A chọn hết · Lăn chuột đổi nét · Delete xoá hình · Ctrl+Enter chép ngay.");
         }
     }
 
     fn general(&self, b: &mut Builder, s: &Settings) {
-        b.card(16.0, 64.0, 688.0, 100.0);
-        b.toggle(32.0, 72.0, 296.0, "Khởi động cùng Windows", self.autostart, false, Hit::Autostart);
-        b.toggle(
-            356.0,
-            72.0,
-            332.0,
-            "Ghi nhớ vùng chọn lần trước",
-            s.remember_selection,
-            false,
-            Hit::RememberSelection,
-        );
-        b.toggle(
-            32.0,
-            104.0,
-            560.0,
-            "Tự động chép vào clipboard sau khi chụp và sau mỗi thao tác",
-            s.auto_copy,
-            false,
-            Hit::AutoCopy,
-        );
-        b.note(32.0, 134.0, "Bấm biểu tượng ở khay/taskbar để mở cài đặt · Chuột phải để chụp nhanh hoặc chụp sau 3 giây.");
+        b.card(16.0, 64.0, 888.0, 112.0);
+        b.toggle(32.0, 72.0, 360.0, "Khởi động cùng Windows", self.autostart, false, Hit::Autostart);
+        b.toggle(468.0, 72.0, 400.0, "Ghi nhớ vùng chọn lần trước", s.remember_selection, false, Hit::RememberSelection);
+        b.toggle(32.0, 108.0, 700.0, "Tự động chép vào clipboard sau khi chụp và sau mỗi thao tác", s.auto_copy, false, Hit::AutoCopy);
+        b.note(32.0, 146.0, "Bấm biểu tượng ở khay/taskbar để mở cài đặt · Chuột phải để chụp nhanh hoặc chụp sau 3 giây.");
 
-        b.card(16.0, 172.0, 688.0, 104.0);
-        b.title(32.0, 180.0, "Công cụ chọn sẵn khi chụp");
+        b.card(16.0, 184.0, 888.0, 116.0);
+        b.title(32.0, 192.0, "Công cụ chọn sẵn khi chụp");
         for (i, tool) in Tool::ALL.into_iter().enumerate() {
-            let x = 32.0 + (i % 5) as f32 * 133.0;
-            let y = 208.0 + (i / 5) as f32 * 32.0;
-            b.segment(x, y, 124.0, tool.name(), s.default_tool == tool, Hit::DefaultTool(tool));
+            let x = 32.0 + (i % 5) as f32 * 172.0;
+            let y = 224.0 + (i / 5) as f32 * 36.0;
+            b.segment(x, y, 164.0, tool.name(), s.default_tool == tool, Hit::DefaultTool(tool));
         }
 
-        b.card(16.0, 284.0, 688.0, 136.0);
-        b.title(32.0, 292.0, "Thư mục lưu nhanh");
-        let folder = if s.save_folder.is_empty() { "Chưa chọn".to_string() } else { s.save_folder.clone() };
-        b.add(32.0, 320.0, 464.0, 28.0, None, Kind::Field { text: folder, active: false });
-        b.add(504.0, 320.0, 96.0, 28.0, Some(Hit::ChooseFolder), Kind::Button("Chọn…"));
-        b.add(608.0, 320.0, 80.0, 28.0, Some(Hit::ClearFolder), Kind::Button("Bỏ"));
-        b.note(32.0, 356.0, "Đã chọn thư mục thì nút Lưu ghi thẳng file PNG vào đó, không hỏi lại.");
-        b.toggle(
-            32.0,
-            384.0,
-            420.0,
-            "Tự lưu một bản vào thư mục này khi sao chép",
-            s.save_on_copy,
-            s.save_folder.is_empty(),
-            Hit::SaveOnCopy,
-        );
-
         // Thẻ 4: Phiên bản & tự động cập nhật.
-        b.card(16.0, 428.0, 688.0, 64.0);
-        let left_w = 480.0;
-        let btn = (528.0, 444.0, 160.0, 32.0);
+        b.card(16.0, 308.0, 888.0, 72.0);
+        let left_w = 640.0;
+        let btn = (712.0, 326.0, 176.0, 36.0);
         match &self.update {
             UpdateState::Idle => {
-                b.title_w(32.0, 436.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.note_w(32.0, 460.0, left_w, "Kiểm tra và cập nhật trực tiếp từ GitHub Releases.");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.note_w(32.0, 344.0, left_w, "Kiểm tra và cập nhật trực tiếp từ GitHub Releases.");
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::CheckUpdate), Kind::Button("Kiểm tra cập nhật"));
             }
             UpdateState::Checking => {
-                b.title_w(32.0, 436.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.note_w(32.0, 460.0, left_w, "Đang kiểm tra bản cập nhật mới…");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.note_w(32.0, 344.0, left_w, "Đang kiểm tra bản cập nhật mới…");
                 b.add(btn.0, btn.1, btn.2, btn.3, None, Kind::DisabledButton("Đang kiểm tra…"));
             }
             UpdateState::UpToDate => {
-                b.title_w(32.0, 436.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.note_w(32.0, 460.0, left_w, "Bạn đang dùng phiên bản mới nhất.");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.note_w(32.0, 344.0, left_w, "Bạn đang dùng phiên bản mới nhất.");
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::CheckUpdate), Kind::Button("Kiểm tra cập nhật"));
             }
             UpdateState::Available(info) => {
-                b.title_w(32.0, 436.0, left_w, format!("Phiên bản v{CURRENT_VERSION} · Có bản mới v{}", info.version));
-                b.note_w(32.0, 460.0, left_w, "Bấm Cập nhật ngay để tải và tự khởi động lại.");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION} · Có bản mới v{}", info.version));
+                b.note_w(32.0, 344.0, left_w, "Bấm Cập nhật ngay để tải và tự khởi động lại.");
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::InstallUpdate), Kind::PrimaryButton("Cập nhật ngay"));
             }
             UpdateState::Downloading { version, percent } => {
-                b.title_w(32.0, 436.0, left_w, format!("Đang tải Chụp Nhanh v{version}… {percent}%"));
-                b.add(32.0, 468.0, left_w, 12.0, None, Kind::Slider { ratio: (*percent as f32 / 100.0).clamp(0.0, 1.0), knob: false });
+                b.title_w(32.0, 314.0, left_w, format!("Đang tải Chụp Nhanh v{version}… {percent}%"));
+                let ratio = (*percent as f32 / 100.0).clamp(0.0, 1.0);
+                b.add(32.0, 350.0, left_w, 12.0, None, Kind::Slider { ratio, knob: false, stops: 0 });
                 b.add(btn.0, btn.1, btn.2, btn.3, None, Kind::DisabledButton("Đang tải…"));
             }
             UpdateState::Installing { version } => {
-                b.title_w(32.0, 436.0, left_w, format!("Đang cài đặt v{version}…"));
-                b.note_w(32.0, 460.0, left_w, "Ứng dụng sẽ tự khởi động lại sau giây lát.");
+                b.title_w(32.0, 314.0, left_w, format!("Đang cài đặt v{version}…"));
+                b.note_w(32.0, 344.0, left_w, "Ứng dụng sẽ tự khởi động lại sau giây lát.");
                 b.add(btn.0, btn.1, btn.2, btn.3, None, Kind::DisabledButton("Đang cài đặt…"));
             }
             UpdateState::Error(msg) => {
-                b.title_w(32.0, 436.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.error_w(32.0, 460.0, left_w, msg.as_str());
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.error_w(32.0, 344.0, left_w, msg.as_str());
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::CheckUpdate), Kind::Button("Kiểm tra lại"));
             }
         }
 
         if !self.message.is_empty() {
-            b.add(16.0, 500.0, 688.0, 28.0, None, Kind::Banner(self.message.clone()));
+            b.add(16.0, 392.0, 888.0, 32.0, None, Kind::Banner(self.message.clone()));
+        }
+    }
+
+    fn library(&self, b: &mut Builder, s: &Settings) {
+        b.card(16.0, 64.0, 888.0, 140.0);
+        b.title(32.0, 70.0, "Thư mục lưu nhanh");
+        let folder = if s.save_folder.is_empty() { "Chưa chọn".to_string() } else { s.save_folder.clone() };
+        b.add(32.0, 102.0, 640.0, 32.0, None, Kind::Field { text: folder, active: false });
+        b.add(680.0, 102.0, 112.0, 32.0, Some(Hit::ChooseFolder), Kind::Button("Chọn…"));
+        b.add(800.0, 102.0, 88.0, 32.0, Some(Hit::ClearFolder), Kind::Button("Bỏ"));
+        b.note(32.0, 138.0, "Nút Lưu ghi thẳng PNG vào đây, mỗi tháng một thư mục con (ví dụ 2027-01).");
+        b.toggle(32.0, 166.0, 480.0, "Tự lưu một bản khi sao chép", s.save_on_copy, s.save_folder.is_empty(), Hit::SaveOnCopy);
+
+        b.card(16.0, 212.0, 888.0, 376.0);
+        let total = self.gallery.files.len();
+        b.title(32.0, 220.0, format!("Ảnh đã lưu ({total})"));
+        if self.message.is_empty() {
+            b.note_w(232.0, 222.0, 340.0, "Bấm để mở · Chuột phải để chép");
+        } else {
+            b.note_w(232.0, 222.0, 340.0, self.message.clone());
+        }
+        let pages = total.div_ceil(PAGE).max(1);
+        if pages > 1 {
+            b.add(580.0, 220.0, 32.0, 32.0, Some(Hit::Page(-1)), Kind::Button("‹"));
+            b.text_widget(620.0, 220.0, 72.0, 32.0, format!("{}/{pages}", self.gallery.page + 1), false, true, false, NOTE);
+            b.add(696.0, 220.0, 32.0, 32.0, Some(Hit::Page(1)), Kind::Button("›"));
+        }
+        if !s.save_folder.is_empty() {
+            b.add(748.0, 220.0, 140.0, 32.0, Some(Hit::OpenFolder), Kind::Button("Mở thư mục"));
+        }
+        if self.gallery.thumbs.is_empty() {
+            let text = if s.save_folder.is_empty() {
+                "Chọn thư mục ở trên để lưu nhanh và xem lại ảnh tại đây."
+            } else {
+                "Chưa có ảnh nào trong thư mục này."
+            };
+            b.note(32.0, 272.0, text);
+        }
+        for (i, thumb) in self.gallery.thumbs.iter().enumerate() {
+            let x = 32.0 + (i % 4) as f32 * 216.0;
+            let y = 260.0 + (i / 4) as f32 * 162.0;
+            b.add(x, y, 208.0, 132.0, Some(Hit::Image(i)), Kind::Thumbnail(i));
+            let stem = thumb.saved.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            b.note_w(x, y + 134.0, 208.0, stem.strip_prefix("anh-chup_").unwrap_or(&stem).to_string());
+        }
+    }
+
+    /// Đọc lại thư mục lưu và tạo ảnh thu nhỏ cho trang đang xem (giữ lại ảnh đã tạo nếu file không đổi).
+    pub fn refresh_library(&mut self, folder: &str) {
+        let gallery = &mut self.gallery;
+        gallery.files = library::list(folder);
+        gallery.page = gallery.page.min(gallery.files.len().saturating_sub(1) / PAGE);
+        let mut old = std::mem::take(&mut gallery.thumbs);
+        gallery.thumbs = gallery.files.iter().skip(gallery.page * PAGE).take(PAGE).map(|saved| {
+            match old.iter().position(|t| t.saved == *saved) {
+                Some(i) => old.swap_remove(i),
+                None => Thumb {
+                    saved: saved.clone(),
+                    image: library::load(&saved.path).and_then(|full| library::shrink(&full)),
+                },
+            }
+        }).collect();
+    }
+
+    /// Đường dẫn của ảnh nằm dưới con trỏ (cho chuột phải).
+    pub fn image_at(&self, s: &Settings, p: Point) -> Option<PathBuf> {
+        match self.hit_at(s, p) {
+            Some(Hit::Image(i)) => self.gallery.thumbs.get(i).map(|t| t.saved.path.clone()),
+            _ => None,
         }
     }
 
@@ -596,14 +752,50 @@ impl Panel {
         self.layout(s).iter().rev().find(|w| w.area.contains(p)).and_then(|w| w.hit)
     }
 
+    fn slider_area(&self, s: &Settings, id: SliderId) -> Option<Area> {
+        self.layout(s).into_iter().find(|w| w.hit == Some(Hit::Slide(id))).map(|w| w.area)
+    }
+
+    /// Nhấn chuột lên một thanh trượt thì bắt đầu kéo. Trả về false nếu không trúng thanh nào.
+    pub fn press(&mut self, s: &mut Settings, p: Point) -> bool {
+        let Some(Hit::Slide(id)) = self.hit_at(s, p) else { return false };
+        self.recording = None;
+        self.message.clear();
+        self.dragging = Some(id);
+        self.drag_to(s, p);
+        true
+    }
+
+    /// Đang kéo thì cập nhật giá trị theo con trỏ (được phép ra ngoài thanh). Trả về true nếu đổi.
+    pub fn drag_to(&mut self, s: &mut Settings, p: Point) -> bool {
+        let Some(id) = self.dragging else { return false };
+        let Some(area) = self.slider_area(s, id) else { return false };
+        id.set(s, id.value_at(area, p.x))
+    }
+
+    /// Thả chuột. Trả về true nếu vừa kết thúc một lần kéo (cần lưu cấu hình).
+    pub fn release(&mut self) -> bool {
+        self.dragging.take().is_some()
+    }
+
+    /// Lăn chuột trên thanh trượt đang rê tới: nhích từng nấc.
+    pub fn wheel(&mut self, s: &mut Settings, delta: i32) -> bool {
+        let Some(Hit::Slide(id)) = self.hover else { return false };
+        let (low, _, step) = id.range();
+        let value = id.get(s);
+        let next = match delta.signum() {
+            1 => value + step,
+            -1 => value.saturating_sub(step).max(low),
+            _ => value,
+        };
+        id.set(s, next)
+    }
+
     pub fn click(&mut self, hit: Option<Hit>, s: &mut Settings) -> Request {
         // Bấm ra ngoài ô đang ghi thì huỷ ghi.
         self.recording = None;
         self.message.clear();
         let Some(hit) = hit else { return Request::None };
-        let step = |value: u32, delta: i32, low: u32, high: u32| {
-            (value as i64 + delta as i64).clamp(low as i64, high as i64) as u32
-        };
         match hit {
             Hit::Tab(tab) => {
                 self.tab = tab;
@@ -615,14 +807,17 @@ impl Panel {
             Hit::Theme(theme) => s.theme = theme,
             Hit::AccentPreset(c) => s.accent = c,
             Hit::Color(target) => return Request::PickColor(target),
-            Hit::ToolWidth(tool, width) => s.tools[tool.index()].width = width,
-            Hit::CommonWidth(width) => s.common_width = width,
+            // Thanh trượt xử lý bằng `press`/`drag_to`/`release`.
+            Hit::Slide(_) => return Request::None,
+            Hit::AddColor => return Request::PickColor(ColorTarget::Palette(s.palette.len())),
+            Hit::RemoveColor(i) => {
+                if s.palette.len() <= PALETTE_MIN || i >= s.palette.len() {
+                    return Request::None;
+                }
+                s.palette.remove(i);
+            }
             Hit::ToolStyle(tool, style) => s.tools[tool.index()].style = style,
             Hit::Separate => s.separate_tool_colors = !s.separate_tool_colors,
-            Hit::Dim(d) => s.dim = step(s.dim, d, 0, 80),
-            Hit::DimSet(val) => s.dim = val.min(80),
-            Hit::LineWidth(i, d) => s.line_widths[i] = step(s.line_widths[i], d, 1, 30),
-            Hit::TextSize(i, d) => s.text_sizes[i] = step(s.text_sizes[i], d, 8, 96),
             Hit::Font(i) => s.font = i,
             Hit::Record(slot) => {
                 self.recording = Some(slot);
@@ -650,6 +845,15 @@ impl Panel {
             Hit::Autostart => return Request::ToggleAutostart,
             Hit::DefaultTool(tool) => s.default_tool = tool,
             Hit::ChooseFolder => return Request::ChooseFolder,
+            Hit::OpenFolder => return Request::OpenFolder,
+            Hit::Image(i) => {
+                return self.gallery.thumbs.get(i).map_or(Request::None, |t| Request::OpenImage(t.saved.path.clone()));
+            }
+            Hit::Page(delta) => {
+                let last = self.gallery.files.len().saturating_sub(1) / PAGE;
+                self.gallery.page = (self.gallery.page as i32 + delta).clamp(0, last as i32) as usize;
+                return Request::None;
+            }
             Hit::ClearFolder => {
                 s.save_folder.clear();
                 s.save_on_copy = false;
@@ -711,7 +915,7 @@ impl Panel {
                 s.capture_hotkeys = d.capture_hotkeys;
                 s.bindings = d.bindings;
             }
-            Tab::General => {}
+            Tab::General | Tab::Library => {}
         }
     }
 
@@ -719,7 +923,14 @@ impl Panel {
         match target {
             ColorTarget::Tool(tool) => s.tools[tool.index()].color = c,
             ColorTarget::Common => s.common_color = c,
-            ColorTarget::Palette(i) => s.palette[i] = c,
+            // Chỉ số bằng độ dài bảng nghĩa là thêm ô mới.
+            ColorTarget::Palette(i) => {
+                if i < s.palette.len() {
+                    s.palette[i] = c;
+                } else if s.palette.len() < PALETTE_MAX {
+                    s.palette.push(c);
+                }
+            }
             ColorTarget::Accent => s.accent = c,
         }
     }
@@ -728,7 +939,7 @@ impl Panel {
         match target {
             ColorTarget::Tool(tool) => s.tools[tool.index()].color,
             ColorTarget::Common => s.common_color,
-            ColorTarget::Palette(i) => s.palette[i],
+            ColorTarget::Palette(i) => s.palette.get(i).copied().unwrap_or(s.accent),
             ColorTarget::Accent => s.accent,
         }
     }
@@ -815,7 +1026,7 @@ impl Panel {
             };
             let hovered = w.hit.is_some() && w.hit == self.hover;
             let pressed = w.hit.is_some() && w.hit == self.pressed;
-            let size = 13.0 * scale;
+            let size = TEXT * scale;
             let text_top = |font, sz: f32| a.top + (a.height() - paint::line_height(font, sz)) / 2.0;
             let centered = |target: &mut Pixmap, font, sz: f32, text: &str, rgb: Rgb| {
                 let x = a.left + (a.width() - paint::text_width(font, sz, text)) / 2.0;
@@ -831,7 +1042,6 @@ impl Panel {
                 Kind::Card => boxed(target, pal.surface, 8.0, 1.0, border_c),
                 Kind::RowBg => fill(target, rounded(a, 6.0 * scale), color_rgb(pal.row_alt, 255)),
                 Kind::Rule => fill_area(target, a, border_c),
-                Kind::HitZone => {}
                 Kind::Label { text, bold, muted, error, size: sz } => {
                     let fsz = *sz * scale;
                     let font = if *bold { &fonts.bold } else { &fonts.regular };
@@ -864,7 +1074,7 @@ impl Panel {
                     }
                     let font = if *selected { &fonts.bold } else { &fonts.regular };
                     let rgb = if *selected { pal.accent_text } else { pal.text };
-                    centered(target, font, 13.5 * scale, text, rgb);
+                    centered(target, font, 15.5 * scale, text, rgb);
                     if *selected {
                         let bar = Area {
                             left: a.left + 16.0 * scale,
@@ -886,7 +1096,7 @@ impl Panel {
                     let bd = if hovered || pressed { accent_text_c } else { ctrl_border };
                     boxed(target, bg, 16.0, 1.0, bd);
                     let label = if *is_dark { "Tối" } else { "Sáng" };
-                    let lsize = 12.5 * scale;
+                    let lsize = 14.0 * scale;
                     let lw = paint::text_width(&fonts.bold, lsize, label);
                     let icon_d = 16.0 * scale;
                     let gap = 6.0 * scale;
@@ -925,7 +1135,7 @@ impl Panel {
                         stroke(target, rounded(outer, 8.0 * scale), 1.5 * scale, accent_text_c);
                         if *selected {
                             let p = |x: f32, y: f32| Point { x: a.left + x * scale, y: a.top + y * scale };
-                            let tick = [p(8.5, 14.5), p(12.2, 18.2), p(19.8, 10.2)];
+                            let tick = [p(9.5, 16.5), p(14.0, 21.0), p(22.5, 11.5)];
                             stroke(target, polyline(&tick, false), 2.1 * scale, color_rgb(ink, 255));
                         } else {
                             let dot = Point { x: (a.left + a.right) / 2.0, y: (a.top + a.bottom) / 2.0 };
@@ -1029,39 +1239,216 @@ impl Panel {
                     let rgb = if *active { pal.accent_text } else { pal.text };
                     centered(target, &fonts.regular, size, &shown, rgb);
                 }
-                Kind::Slider { ratio, knob } => {
+                Kind::Slider { ratio, knob, stops } => {
                     let ratio = ratio.clamp(0.0, 1.0);
                     let track_h = 6.0 * scale;
                     let cy = (a.top + a.bottom) / 2.0;
-                    let track = Area { left: a.left, top: cy - track_h / 2.0, right: a.right, bottom: cy + track_h / 2.0 };
+                    let knob_r = KNOB * scale;
+                    // Thanh có núm thì chừa hai đầu đúng bằng bán kính núm, khớp với `SliderId::value_at`.
+                    let inset = if *knob { knob_r } else { 0.0 };
+                    let (from, to) = (a.left + inset, a.right - inset);
+                    let track = Area { left: from, top: cy - track_h / 2.0, right: to, bottom: cy + track_h / 2.0 };
                     fill(target, rounded(track, track_h / 2.0), color_rgb(pal.control, 255));
-                    stroke(target, rounded(track, track_h / 2.0), scale, border_c);
-                    let fill_x = a.left + a.width() * ratio;
+                    stroke(target, rounded(track, track_h / 2.0), scale, ctrl_border);
+                    let at = from + (to - from) * ratio;
                     if ratio > 0.0 {
-                        let active = Area { right: fill_x.max(a.left + track_h), ..track };
+                        let active = Area { right: at.max(from + track_h), ..track };
                         fill(target, rounded(active, track_h / 2.0), accent_c);
                     }
+                    for k in 0..*stops {
+                        let x = from + (to - from) * k as f32 / (*stops - 1).max(1) as f32;
+                        fill(target, paint::circle(Point { x, y: cy }, 2.0 * scale), ctrl_border);
+                    }
                     if *knob {
-                        let knob_r = (a.height() * 0.42).clamp(5.0 * scale, 7.5 * scale);
-                        fill(target, paint::circle(Point { x: fill_x.clamp(a.left + knob_r, a.right - knob_r), y: cy }, knob_r), color_rgb(pal.surface, 255));
-                        stroke(target, paint::circle(Point { x: fill_x.clamp(a.left + knob_r, a.right - knob_r), y: cy }, knob_r), 2.0 * scale, accent_c);
+                        let active = hovered || pressed || w.hit == self.dragging.map(Hit::Slide);
+                        let r = if active { knob_r } else { knob_r - scale };
+                        fill(target, paint::circle(Point { x: at, y: cy }, r), color_rgb(pal.surface, 255));
+                        stroke(target, paint::circle(Point { x: at, y: cy }, r - scale), 2.5 * scale, accent_text_c);
+                    }
+                }
+                Kind::StyleOption { tool, style, selected } => {
+                    let (bg, rgb, bd, sw) = if *selected {
+                        (pal.selected_bg, pal.accent_text, accent_text_c, 1.6)
+                    } else if hovered || pressed {
+                        (pal.hover, pal.text, accent_text_c, 1.0)
+                    } else {
+                        (pal.surface, pal.text, ctrl_border, 1.0)
+                    };
+                    boxed(target, bg, 6.0, sw, bd);
+                    let (pw, ph) = (a.width() - 12.0 * scale, 24.0 * scale);
+                    if let Some(mut icon) = Pixmap::new(pw as u32, ph as u32) {
+                        icon.fill(color_rgb(bg, 255));
+                        draw_sample(&mut icon, fonts, *tool, style_look(*style, rgb), scale, true);
+                        blit_at(target, &icon, a.left + 6.0 * scale, a.top + 3.0 * scale);
+                    }
+                    let font = if *selected { &fonts.bold } else { &fonts.regular };
+                    let mut fsz = 11.5 * scale;
+                    let text = tool.styles()[*style];
+                    let room = a.width() - 4.0 * scale;
+                    let wide = paint::text_width(font, fsz, text);
+                    if wide > room {
+                        fsz *= room / wide;
+                    }
+                    let x = a.left + (a.width() - paint::text_width(font, fsz, text)) / 2.0;
+                    paint::text(target, font, fsz, x, a.top + 27.0 * scale, text, rgb);
+                }
+                Kind::Preview(preview) => {
+                    if let Some(image) = render_preview(*preview, fonts, &pal, a.width() as u32, a.height() as u32, scale) {
+                        blit_at(target, &image, a.left, a.top);
+                    }
+                    stroke(target, rounded(a, 0.0), scale, border_c);
+                }
+                Kind::Thumbnail(i) => {
+                    boxed(target, pal.control, 6.0, 1.0, border_c);
+                    let Some(thumb) = self.gallery.thumbs.get(*i) else { continue };
+                    if let Some(image) = &thumb.image {
+                        let pad = 4.0 * scale;
+                        let (room_w, room_h) = (a.width() - 2.0 * pad, a.height() - 2.0 * pad);
+                        let ratio = (room_w / image.width() as f32).min(room_h / image.height() as f32).min(scale);
+                        let x = a.left + (a.width() - image.width() as f32 * ratio) / 2.0;
+                        let y = a.top + (a.height() - image.height() as f32 * ratio) / 2.0;
+                        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+                        target.draw_pixmap(0, 0, image.as_ref(), &paint, Transform::from_row(ratio, 0.0, 0.0, ratio, x, y), None);
+                    } else {
+                        centered(target, &fonts.regular, NOTE * scale, "Không đọc được ảnh", pal.muted);
+                    }
+                    if hovered || pressed {
+                        stroke(target, rounded(a, 6.0 * scale), 2.0 * scale, accent_text_c);
                     }
                 }
                 Kind::Banner(message) => {
                     fill(target, rounded(a, 6.0 * scale), color_rgb(pal.banner_bg, 255));
                     let stripe = Area { right: a.left + 4.0 * scale, ..a };
                     fill(target, rounded(stripe, 2.0 * scale), accent_c);
-                    let bsz = 12.0 * scale;
+                    let bsz = NOTE * scale;
                     paint::text(target, &fonts.bold, bsz, a.left + 12.0 * scale, text_top(&fonts.bold, bsz), message, pal.accent_text);
                 }
                 Kind::HexLabel(c) => {
                     boxed(target, pal.control, 6.0, 1.0, border_c);
                     let hex = format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
-                    centered(target, &fonts.regular, 12.5 * scale, &hex, pal.muted);
+                    centered(target, &fonts.regular, 14.0 * scale, &hex, pal.muted);
                 }
             }
         }
     }
+}
+
+fn level_name(tool: Tool, level: usize) -> &'static str {
+    let names = match tool {
+        Tool::Text | Tool::Number | Tool::Pixelate => ["Nhỏ", "Vừa", "Lớn"],
+        _ => ["Mảnh", "Vừa", "Đậm"],
+    };
+    names[level.min(2)]
+}
+
+/// Nét dùng cho hình minh hoạ trên nút kiểu.
+fn style_look(style: usize, color: Rgb) -> Look {
+    Look { color, level: 0, line: 2.5, text_size: 16.0, style }
+}
+
+fn blit_at(target: &mut Pixmap, image: &Pixmap, x: f32, y: f32) {
+    target.draw_pixmap(x.round() as i32, y.round() as i32, image.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+}
+
+/// Vẽ một hình mẫu của `tool` lấp đầy `canvas`, bằng đúng bộ vẽ dùng khi chụp.
+fn draw_sample(canvas: &mut Pixmap, fonts: &Fonts, tool: Tool, look: Look, scale: f32, icon: bool) {
+    let (w, h) = (canvas.width() as f32, canvas.height() as f32);
+    let p = |x: f32, y: f32| Point { x, y };
+    let pad = if icon { 4.0 * scale } else { 10.0 * scale };
+    let (left, right, mid) = (pad, w - pad, h / 2.0);
+    // Chữ nền để thấy được độ trong của bút đánh dấu và tác dụng làm mờ.
+    if matches!(tool, Tool::Marker | Tool::Pixelate) {
+        let size = 14.0 * scale;
+        let ink = if look.color == (255, 255, 255) { (150, 150, 160) } else { (90, 94, 110) };
+        let y = mid - paint::line_height(&fonts.bold, size) / 2.0;
+        paint::text(canvas, &fonts.bold, size, left, y, if icon { "Abc12" } else { "Khách 0900 123" }, ink);
+    }
+    let shape = match tool {
+        Tool::Move => return,
+        Tool::Pen => {
+            let wave = (0..=24).map(|i| {
+                let t = i as f32 / 24.0;
+                p(left + (right - left) * t, mid - (t * std::f32::consts::TAU).sin() * h * 0.22)
+            });
+            Shape::Pen(wave.collect())
+        }
+        Tool::Marker => Shape::Marker(vec![p(left, mid), p(right, mid)]),
+        Tool::Line => Shape::Line(p(left, mid), p(right, mid)),
+        Tool::Arrow if look.style == 3 => {
+            let label = if icon { "" } else { "120" };
+            Shape::Dimension(p(left, mid), p(right, mid), label.into())
+        }
+        Tool::Arrow => Shape::Arrow(p(left, mid), p(right, mid)),
+        Tool::Rectangle => Shape::Rectangle(p(left, h * 0.16), p(right, h * 0.84)),
+        Tool::Ellipse => Shape::Ellipse(p(left, h * 0.14), p(right, h * 0.86)),
+        Tool::Pixelate => Shape::Pixelate(p(w * 0.3, h * 0.1), p(right, h * 0.9)),
+        Tool::Text => {
+            let label = if icon { "Aa" } else { "Chữ Aa" };
+            let font = fonts.text.as_ref().unwrap_or(&fonts.bold);
+            let x = (w - paint::text_width(font, look.text_size * scale, label)) / 2.0;
+            Shape::Text(p(x.max(pad), mid), label.into())
+        }
+        Tool::Number => Shape::Number(p(w / 2.0, mid), 1),
+    };
+    // Số thứ tự cỡ lớn cao hơn nút, thu lại cho vừa.
+    let shrink = if icon && tool == Tool::Number { 0.9 } else { 1.0 };
+    render::annotation(canvas, fonts, &Annotation::new(shape, look, scale * shrink), false);
+}
+
+fn render_preview(preview: Preview, fonts: &Fonts, pal: &UiPalette, width: u32, height: u32, scale: f32) -> Option<Pixmap> {
+    let mut canvas = Pixmap::new(width, height)?;
+    let (w, h) = (width as f32, height as f32);
+    // Nền "giấy" giả lập nội dung màn hình; đổi sang nền tối khi mực quá nhạt.
+    let paper = |ink: Rgb| if paint::contrast_ratio(ink, (255, 255, 255)) < 1.15 { (52, 54, 66) } else { (255, 255, 255) };
+    match preview {
+        Preview::Tool { tool, look } => {
+            let ink = if tool == Tool::Pixelate && look.style == 0 { (0, 0, 0) } else { look.color };
+            canvas.fill(color_rgb(paper(ink), 255));
+            draw_sample(&mut canvas, fonts, tool, look, scale, false);
+        }
+        Preview::LineWidth(px) => {
+            canvas.fill(color_rgb(pal.surface, 255));
+            let ends = [Point { x: 20.0 * scale, y: h / 2.0 }, Point { x: w - 20.0 * scale, y: h / 2.0 }];
+            stroke(&mut canvas, polyline(&ends, false), px as f32 * scale, color_rgb(pal.text, 255));
+        }
+        Preview::TextSize(px) => {
+            canvas.fill(color_rgb(pal.surface, 255));
+            let font = fonts.text.as_ref().unwrap_or(&fonts.bold);
+            // Ô xem trước cao 36px: cỡ lớn hơn 26 được thu nhỏ và ghi rõ.
+            let size = px.min(26) as f32 * scale;
+            let y = (h - paint::line_height(font, size)) / 2.0;
+            paint::text(&mut canvas, font, size, 8.0 * scale, y, "Aa 12", pal.text);
+            if px > 26 {
+                let small = 11.0 * scale;
+                let x = w - paint::text_width(&fonts.regular, small, "thu nhỏ") - 4.0 * scale;
+                paint::text(&mut canvas, &fonts.regular, small, x, h - 15.0 * scale, "thu nhỏ", pal.muted);
+            }
+        }
+        Preview::Dim(percent) => {
+            canvas.fill(color_rgb((255, 255, 255), 255));
+            for row in 0..8 {
+                let y = (8.0 + row as f32 * 12.0) * scale;
+                let line = Area { left: 10.0 * scale, top: y, right: w - (14.0 + (row % 3) as f32 * 26.0) * scale, bottom: y + 5.0 * scale };
+                fill_area(&mut canvas, line, color_rgb((120, 140, 190), 255));
+            }
+            let mut out = render::dimmed(&canvas, percent);
+            let selection = Area { left: (w * 0.24).round(), top: (h * 0.24).round(), right: (w * 0.76).round(), bottom: (h * 0.76).round() };
+            let (from, to) = (selection.left as usize, selection.right as usize);
+            for y in selection.top as usize..selection.bottom as usize {
+                let row = y * width as usize;
+                out.data_mut()[(row + from) * 4..(row + to) * 4].copy_from_slice(&canvas.data()[(row + from) * 4..(row + to) * 4]);
+            }
+            let corners = [
+                Point { x: selection.left, y: selection.top },
+                Point { x: selection.right, y: selection.top },
+                Point { x: selection.right, y: selection.bottom },
+                Point { x: selection.left, y: selection.bottom },
+            ];
+            stroke(&mut out, polyline(&corners, true), 1.5 * scale, color_rgb(pal.accent_fill, 255));
+            return Some(out);
+        }
+    }
+    Some(canvas)
 }
 
 #[cfg(test)]
@@ -1114,13 +1501,16 @@ mod tests {
             UpdateState::Installing { version: "0.8.0".into() },
             UpdateState::Error("Không thể kết nối tới GitHub, vui lòng thử lại sau.".into()),
         ];
-        for tab in [Tab::Tools, Tab::Appearance, Tab::Shortcuts, Tab::General] {
+        for tab in [Tab::Tools, Tab::Appearance, Tab::Shortcuts, Tab::General, Tab::Library] {
             let states: &[UpdateState] = if tab == Tab::General { &update_states } else { &update_states[..1] };
             for separate in [true, false] {
                 for system_dark in [false, true] {
                     for message in ["", "Thử nghiệm thông báo lỗi"] {
                         for state in states {
-                            let s = Settings { separate_tool_colors: separate, ..Settings::default() };
+                            let mut s = Settings { separate_tool_colors: separate, ..Settings::default() };
+                            if system_dark {
+                                s.palette.resize(PALETTE_MAX, (1, 2, 3));
+                            }
                             let mut p = Panel::with_system_dark(false, system_dark);
                             p.tab = tab;
                             p.message = message.to_string();
@@ -1138,13 +1528,85 @@ mod tests {
     }
 
     #[test]
-    fn dim_slider_click_sets_dim() {
+    fn sliders_drag_in_steps_and_clamp_outside_the_track() {
         let mut s = Settings::default();
         let mut p = Panel::new(false);
-        assert_eq!(p.click(Some(Hit::DimSet(70)), &mut s), Request::Changed);
-        assert_eq!(s.dim, 70);
-        assert_eq!(p.click(Some(Hit::DimSet(120)), &mut s), Request::Changed);
-        assert_eq!(s.dim, 80);
+        p.tab = Tab::Appearance;
+        assert_eq!(s.dim, 60);
+        for id in [SliderId::Dim, SliderId::LineWidth(2), SliderId::TextSize(0)] {
+            let a = p.slider_area(&s, id).unwrap();
+            let (low, high, step) = id.range();
+            assert!(p.press(&mut s, center(a)));
+            p.drag_to(&mut s, Point { x: -50.0, y: 0.0 });
+            assert_eq!(id.get(&s), low);
+            p.drag_to(&mut s, Point { x: WIDTH + 50.0, y: 0.0 });
+            assert_eq!(id.get(&s), high);
+            p.drag_to(&mut s, Point { x: a.left + a.width() * 0.4, y: 0.0 });
+            assert_eq!((id.get(&s) - low) % step, 0);
+            assert!(p.release());
+            assert!(!p.release());
+        }
+        assert!(!p.press(&mut s, Point { x: 1.0, y: 1.0 }));
+
+        p.hover = Some(Hit::Slide(SliderId::Dim));
+        s.dim = 60;
+        assert!(p.wheel(&mut s, 120));
+        assert_eq!(s.dim, 65);
+        assert!(p.wheel(&mut s, -120));
+        assert_eq!(s.dim, 60);
+    }
+
+    #[test]
+    fn tool_width_slider_snaps_to_three_levels() {
+        let mut s = Settings::default();
+        let mut p = Panel::new(false);
+        let id = SliderId::ToolWidth(Tool::Arrow);
+        let a = p.slider_area(&s, id).unwrap();
+        assert!(p.press(&mut s, Point { x: a.right - 1.0, y: a.top + 1.0 }));
+        assert_eq!(s.tools[Tool::Arrow.index()].width, 2);
+        p.drag_to(&mut s, Point { x: a.left, y: a.top });
+        assert_eq!(s.tools[Tool::Arrow.index()].width, 0);
+    }
+
+    #[test]
+    fn palette_colors_can_be_added_and_removed_within_limits() {
+        let mut s = Settings::default();
+        let mut p = Panel::new(false);
+        assert_eq!(p.click(Some(Hit::AddColor), &mut s), Request::PickColor(ColorTarget::Palette(8)));
+        assert_eq!(s.palette.len(), 8, "huỷ hộp chọn màu thì không thêm ô");
+        for _ in 0..10 {
+            let next = ColorTarget::Palette(s.palette.len());
+            Panel::set_color(&mut s, next, (1, 2, 3));
+        }
+        assert_eq!(s.palette.len(), PALETTE_MAX);
+        for _ in 0..20 {
+            p.click(Some(Hit::RemoveColor(0)), &mut s);
+        }
+        assert_eq!(s.palette.len(), PALETTE_MIN);
+    }
+
+    #[test]
+    fn library_pages_through_saved_images() {
+        let root = std::env::temp_dir().join(format!("chupnhanh-panel-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("2027-01")).unwrap();
+        for i in 0..PAGE + 2 {
+            Pixmap::new(8, 8).unwrap().save_png(root.join(format!("2027-01/a{i}.png"))).unwrap();
+        }
+        let mut s = Settings { save_folder: root.to_string_lossy().into_owned(), ..Settings::default() };
+        let mut p = Panel::new(false);
+        p.tab = Tab::Library;
+        p.refresh_library(&s.save_folder);
+        assert_eq!(p.gallery.thumbs.len(), PAGE);
+        for w in p.layout(&s).iter().filter(|w| w.hit.is_some()) {
+            assert!(w.area.right <= WIDTH && w.area.bottom <= FOOTER || w.area.top >= FOOTER);
+            assert_eq!(p.hit_at(&s, center(w.area)), w.hit);
+        }
+        assert!(matches!(p.click(Some(Hit::Image(0)), &mut s), Request::OpenImage(_)));
+        p.click(Some(Hit::Page(5)), &mut s);
+        p.refresh_library(&s.save_folder);
+        assert_eq!(p.gallery.thumbs.len(), 2);
+        assert_eq!(p.click(Some(Hit::Image(7)), &mut s), Request::None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -273,7 +273,8 @@ pub struct ToolSetting {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    pub palette: [Rgb; 8],
+    /// Màu trên thanh công cụ, từ `PALETTE_MIN` đến `PALETTE_MAX` ô.
+    pub palette: Vec<Rgb>,
     pub tools: [ToolSetting; TOOL_COUNT],
     /// Tắt thì mọi công cụ dùng chung một màu và một độ dày.
     pub separate_tool_colors: bool,
@@ -298,7 +299,16 @@ pub struct Settings {
 }
 
 pub const DEFAULT_MAGENTA: Rgb = (217, 22, 152); // #D91698 (4.65:1 với #FFFFFF)
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
+
+pub const PALETTE_MIN: usize = 2;
+pub const PALETTE_MAX: usize = 12;
+
+pub const DIM_MAX: u32 = 80;
+pub const DIM_STEP: u32 = 5;
+pub const DEFAULT_DIM: u32 = 60;
+pub const LINE_WIDTH_RANGE: (u32, u32) = (1, 30);
+pub const TEXT_SIZE_RANGE: (u32, u32) = (8, 96);
 
 pub const ACCENT_PRESETS: [(&str, Rgb); 5] = [
     ("Magenta", DEFAULT_MAGENTA),
@@ -333,7 +343,7 @@ impl Default for Settings {
             bindings[Command::Tool(tool).index()] = Hotkey::new(0, key as u16);
         }
         Settings {
-            palette: DEFAULT_PALETTE,
+            palette: DEFAULT_PALETTE.to_vec(),
             tools,
             separate_tool_colors: true,
             common_color: DEFAULT_PALETTE[0],
@@ -343,7 +353,7 @@ impl Default for Settings {
             font: 0,
             accent: DEFAULT_MAGENTA,
             theme: Theme::System,
-            dim: 50,
+            dim: DEFAULT_DIM,
             default_tool: Tool::Arrow,
             capture_hotkeys: [Hotkey::WIN_SHIFT_S, Hotkey::new(0, VK_PRINT_SCREEN)],
             bindings,
@@ -402,6 +412,7 @@ impl Settings {
             out.push_str(&format!("{key}={value}\n"));
         };
         put("version".into(), SETTINGS_VERSION.to_string());
+        put("palette.count".into(), self.palette.len().to_string());
         for (i, c) in self.palette.iter().enumerate() {
             put(format!("palette.{i}"), hex(*c));
         }
@@ -444,6 +455,9 @@ impl Settings {
     pub fn parse_with_migration(text: &str) -> (Settings, bool) {
         let mut s = Settings::default();
         let mut version = 0u32;
+        // Số ô và màu được gom lại rồi áp một lần, để thứ tự dòng trong file không quan trọng.
+        let mut palette_count = None;
+        let mut palette_colors = [None; PALETTE_MAX];
         for line in text.trim_start_matches('\u{FEFF}').lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let (name, index) = match key.split_once('.') {
@@ -453,9 +467,10 @@ impl Settings {
             let number = value.parse::<u32>().ok();
             match name {
                 "version" => version = number.unwrap_or(0),
+                "palette" if key == "palette.count" => palette_count = number,
                 "palette" => {
-                    if let (Some(slot), Some(c)) = (s.palette.get_mut(index), parse_hex(value)) {
-                        *slot = c;
+                    if let (Some(slot), Some(c)) = (palette_colors.get_mut(index), parse_hex(value)) {
+                        *slot = Some(c);
                     }
                 }
                 "tool" => {
@@ -475,18 +490,18 @@ impl Settings {
                 "common_width" => s.common_width = number.map_or(s.common_width, |n| n.min(2) as usize),
                 "line_width" => {
                     if let (Some(slot), Some(n)) = (s.line_widths.get_mut(index), number) {
-                        *slot = n.clamp(1, 30);
+                        *slot = n.clamp(LINE_WIDTH_RANGE.0, LINE_WIDTH_RANGE.1);
                     }
                 }
                 "text_size" => {
                     if let (Some(slot), Some(n)) = (s.text_sizes.get_mut(index), number) {
-                        *slot = n.clamp(8, 96);
+                        *slot = n.clamp(TEXT_SIZE_RANGE.0, TEXT_SIZE_RANGE.1);
                     }
                 }
                 "font" => s.font = number.map_or(s.font, |n| (n as usize).min(FONTS.len() - 1)),
                 "accent" => s.accent = parse_hex(value).unwrap_or(s.accent),
                 "theme" => s.theme = Theme::parse(value).unwrap_or(s.theme),
-                "dim" => s.dim = number.map_or(s.dim, |n| n.min(80)),
+                "dim" => s.dim = number.map_or(s.dim, |n| n.min(DIM_MAX)),
                 "default_tool" => {
                     if let Some(tool) = number.and_then(|n| Tool::ALL.get(n as usize)) {
                         s.default_tool = *tool;
@@ -514,9 +529,18 @@ impl Settings {
                 _ => {}
             }
         }
+        let count = palette_count.map_or(DEFAULT_PALETTE.len(), |n| (n as usize).clamp(PALETTE_MIN, PALETTE_MAX));
+        s.palette = (0..count)
+            .map(|i| palette_colors[i].unwrap_or(DEFAULT_PALETTE[i % DEFAULT_PALETTE.len()]))
+            .collect();
         let mut migrated = false;
-        if version < SETTINGS_VERSION && s.default_tool == Tool::Move {
+        if version < 2 && s.default_tool == Tool::Move {
             s.default_tool = Tool::Arrow;
+            migrated = true;
+        }
+        // Bản < v3 mặc định tối 50%: ai còn đúng mức đó được nâng lên mặc định mới.
+        if version < 3 && s.dim == 50 && text.contains("dim=") {
+            s.dim = DEFAULT_DIM;
             migrated = true;
         }
         (s, migrated)
@@ -539,6 +563,7 @@ mod tests {
             ..Settings::default()
         };
         s.palette[7] = (1, 2, 3);
+        s.palette.push((4, 5, 6));
         s.tools[Tool::Arrow.index()].style = 3;
         s.capture_hotkeys[1] = Hotkey::NONE;
         assert_eq!(Settings::parse(&s.serialize()), s);
@@ -594,7 +619,7 @@ mod tests {
     fn bad_values_keep_defaults() {
         let s = Settings::parse("palette.99=000000\ntool.3=zz,9,9\ndim=abc\nfont=50\ntheme=invalid\nrác\n");
         assert_eq!(s.tools, Settings::default().tools);
-        assert_eq!(s.dim, 50);
+        assert_eq!(s.dim, DEFAULT_DIM);
         assert_eq!(s.font, FONTS.len() - 1);
         assert_eq!(s.theme, Theme::System);
     }
@@ -605,6 +630,26 @@ mod tests {
         let s = Settings::parse(&legacy);
         assert_eq!(s.palette[0], (0x11, 0x22, 0x33));
         assert_eq!(s.palette[7], DEFAULT_PALETTE[7]);
+    }
+
+    #[test]
+    fn palette_size_round_trips_and_is_clamped() {
+        let mut s = Settings::default();
+        s.palette.truncate(3);
+        assert_eq!(Settings::parse(&s.serialize()).palette, s.palette);
+        assert_eq!(Settings::parse("palette.count=0\n").palette.len(), PALETTE_MIN);
+        assert_eq!(Settings::parse("palette.count=99\n").palette.len(), PALETTE_MAX);
+    }
+
+    #[test]
+    fn old_default_dim_is_upgraded_once() {
+        let (s, migrated) = Settings::parse_with_migration("version=2\ndim=50\ndefault_tool=0\n");
+        assert!(migrated);
+        assert_eq!(s.dim, DEFAULT_DIM);
+        // Người dùng v2 đã chủ động chọn "Di chuyển" thì giữ nguyên.
+        assert_eq!(s.default_tool, Tool::Move);
+        assert_eq!(Settings::parse("version=2\ndim=40\n").dim, 40);
+        assert_eq!(Settings::parse("version=3\ndim=50\n").dim, 50);
     }
 
     #[test]
