@@ -1,8 +1,13 @@
 # Chụp Nhanh
 
-App chụp màn hình cho Windows, viết bằng Rust (Win32 + tiny-skia). Phiên bản **0.7.0**.
+App chụp màn hình cho Windows, viết bằng Rust (Win32 + tiny-skia). Phiên bản **0.8.0**.
 
 Mã nguồn & phát hành: https://github.com/khoadev99/ChupNhanh
+
+## Tính năng mới ở 0.8.0
+- **Tab Lưu ảnh**: xem ảnh thu nhỏ của thư mục lưu nhanh, bấm để mở, chuột phải để chép. Ảnh lưu được xếp vào thư mục con theo tháng (`2027-01`).
+- **Cài đặt dễ nhìn hơn**: chữ lớn hơn, thanh trượt kèm xem trước, hình minh hoạ cho từng kiểu vẽ.
+- Bảng màu thanh công cụ thêm/bớt được (2–12 màu); độ tối ngoài vùng chọn mặc định 60%.
 
 ## Tính năng mới ở 0.7.0 (tối ưu hiệu năng & UX lấy cảm hứng từ UniCap)
 - **Tối ưu tốc độ mở & RAM khi auto-copy**:

@@ -2,6 +2,7 @@
 //! Mọi Pixmap ở đây lưu byte theo thứ tự BGRA (giống DIB của Windows).
 
 pub mod editor;
+pub mod library;
 pub mod paint;
 pub mod panel;
 pub mod render;

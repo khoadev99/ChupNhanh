@@ -8,9 +8,10 @@ use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::FontVec;
+use chupnhanh::library;
 use chupnhanh::editor::{Action, Area, Cursor, Editor, Key, Monitor, Point, TextKey};
 use chupnhanh::paint::{Fonts, circle, color, color_rgb, fill, fill_area};
-use chupnhanh::panel::{self, CaptureSupport, ColorTarget, Panel, Request, Slot};
+use chupnhanh::panel::{self, CaptureSupport, ColorTarget, Panel, Request, Slot, Tab};
 use chupnhanh::render;
 use chupnhanh::settings::*;
 use chupnhanh::settings::{VK_DELETE, VK_ESCAPE};
@@ -1232,24 +1233,33 @@ fn export() -> Option<Pixmap> {
     with_session(|s| with_app(|app| render::export(&s.editor, &s.background, &app.fonts.borrow())))??
 }
 
-fn file_name() -> String {
-    let now = unsafe {
+fn local_time() -> SYSTEMTIME {
+    unsafe {
         let mut now = zeroed();
         GetLocalTime(&mut now);
         now
-    };
+    }
+}
+
+fn file_name() -> String {
+    file_name_at(&local_time())
+}
+
+fn file_name_at(now: &SYSTEMTIME) -> String {
     format!(
         "anh-chup_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png",
         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
     )
 }
 
-/// Ghi vào thư mục lưu nhanh, không đè file trùng tên.
+/// Ghi vào thư mục con theo tháng trong thư mục lưu nhanh, không đè file trùng tên.
 fn save_to_folder(folder: &str, image: &Pixmap) -> Result<PathBuf, String> {
     let bytes = encode_png(image)?;
-    let folder = PathBuf::from(folder);
+    // Một lần đọc giờ cho cả tên thư mục và tên file, để không lệch nhau lúc giao tháng.
+    let now = local_time();
+    let folder = PathBuf::from(folder).join(library::month_folder(now.wYear, now.wMonth));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let name = file_name();
+    let name = file_name_at(&now);
     let mut path = folder.join(&name);
     let mut number = 2;
     while path.exists() {
@@ -1800,6 +1810,40 @@ fn sync_hotkeys() {
     }
 }
 
+/// Đọc lại ảnh đã lưu khi đang ở tab "Lưu ảnh".
+fn refresh_library() {
+    let folder = settings().save_folder;
+    with_preferences(|p| {
+        if p.panel.tab == Tab::Library {
+            p.panel.refresh_library(&folder);
+        }
+    });
+}
+
+unsafe fn shell_open(owner: HWND, path: &str) {
+    unsafe {
+        let result = ShellExecuteW(owner, wide("open").as_ptr(), wide(path).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        if result as usize <= 32 {
+            message_box(owner, &format!("Không mở được: {path}"));
+        }
+    }
+}
+
+/// Chuột phải lên ảnh thu nhỏ: chép ảnh gốc vào clipboard.
+fn settings_copy_image(window: HWND, at: Point) {
+    let path = with_preferences(|p| {
+        let point = Point { x: at.x / p.scale, y: at.y / p.scale };
+        SETTINGS.with(|s| p.panel.image_at(&s.borrow(), point))
+    })
+    .flatten();
+    let Some(path) = path else { return };
+    let owner = with_app(|a| a.main).unwrap_or(window);
+    let copied = library::load(&path).is_some_and(|image| unsafe { copy_to_clipboard(owner, &image) });
+    let message = if copied { "Đã chép ảnh vào clipboard." } else { "Không chép được ảnh này." };
+    with_preferences(|p| p.panel.message = message.into());
+    redraw(window);
+}
+
 fn settings_changed(window: HWND) {
     if let Err(e) = save_settings() {
         with_preferences(|p| p.panel.message = format!("Không lưu được cấu hình: {e}"));
@@ -1809,6 +1853,7 @@ fn settings_changed(window: HWND) {
     with_preferences(|p| p.panel.system_dark = sys_dark);
     unsafe { apply_window_theme(window, dark) };
     update_tray_icon();
+    refresh_library();
     redraw(window);
 }
 
@@ -1825,7 +1870,13 @@ fn settings_click(window: HWND, at: Point) {
         })
     });
     match request.unwrap_or(Request::None) {
-        Request::None => redraw(window),
+        Request::None => {
+            // Đổi tab hoặc lật trang thư viện.
+            refresh_library();
+            redraw(window);
+        }
+        Request::OpenFolder => unsafe { shell_open(window, &settings().save_folder) },
+        Request::OpenImage(path) => unsafe { shell_open(window, &path.to_string_lossy()) },
         Request::Changed => settings_changed(window),
         Request::PickColor(target) => {
             if let Some(c) = unsafe { choose_color(window, target) } {
@@ -1972,6 +2023,13 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                 } else {
                     settings_click(window, point_from(lparam));
                 }
+            }
+            WM_RBUTTONUP => settings_copy_image(window, point_from(lparam)),
+            // Quay lại cửa sổ thì cập nhật ảnh vừa chụp.
+            WM_ACTIVATE if (wparam & 0xFFFF) != 0 => {
+                refresh_library();
+                redraw(window);
+                return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_CAPTURECHANGED => {
                 if with_preferences(|p| p.panel.release()) == Some(true) {

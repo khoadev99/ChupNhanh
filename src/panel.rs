@@ -1,7 +1,10 @@
 //! Giao diện cửa sổ cài đặt: hệ thống màu WCAG AA (60-30-10), lưới 4px/8px, phân cấp chữ 3 bậc & tương tác đầy đủ.
 
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use std::path::PathBuf;
 
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+
+use crate::library::{self, PAGE, Saved};
 use crate::editor::{Annotation, Area, Look, Point, Shape};
 use crate::paint::{self, Fonts, color_rgb, fill, fill_area, polyline, stroke};
 use crate::render::{self, contrast, draw_tool_icon, rounded};
@@ -30,6 +33,7 @@ pub enum Tab {
     Appearance,
     Shortcuts,
     General,
+    Library,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,6 +140,10 @@ pub enum Hit {
     DefaultTool(Tool),
     ChooseFolder,
     ClearFolder,
+    OpenFolder,
+    /// Ảnh thứ mấy trên trang đang xem.
+    Image(usize),
+    Page(i32),
     SaveOnCopy,
     AutoCopy,
     RememberSelection,
@@ -147,12 +155,14 @@ pub enum Hit {
 }
 
 /// Việc cần lớp hệ điều hành làm sau một cú bấm.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     None,
     Changed,
     PickColor(ColorTarget),
     ChooseFolder,
+    OpenFolder,
+    OpenImage(PathBuf),
     ToggleAutostart,
     CheckUpdate,
     InstallUpdate,
@@ -263,6 +273,8 @@ enum Kind {
     /// Nút chọn kiểu: hình minh hoạ vẽ bằng đúng bộ vẽ của app, kèm tên.
     StyleOption { tool: Tool, style: usize, selected: bool },
     Preview(Preview),
+    /// Ô ảnh đã lưu, đánh số trong trang.
+    Thumbnail(usize),
     Button(&'static str),
     PrimaryButton(&'static str),
     DisabledButton(&'static str),
@@ -283,6 +295,20 @@ enum Preview {
     Dim(u32),
 }
 
+struct Thumb {
+    saved: Saved,
+    /// None: file hỏng hoặc quá lớn.
+    image: Option<Pixmap>,
+}
+
+/// Thư viện ảnh của thư mục lưu nhanh.
+#[derive(Default)]
+struct Gallery {
+    files: Vec<Saved>,
+    page: usize,
+    thumbs: Vec<Thumb>,
+}
+
 pub struct Widget {
     pub area: Area,
     pub hit: Option<Hit>,
@@ -299,6 +325,7 @@ pub struct Panel {
     pub pressed: Option<Hit>,
     pub dragging: Option<SliderId>,
     pub update: UpdateState,
+    gallery: Gallery,
 }
 
 fn area(x: f32, y: f32, width: f32, height: f32) -> Area {
@@ -378,6 +405,7 @@ impl Panel {
             pressed: None,
             dragging: None,
             update: UpdateState::Idle,
+            gallery: Gallery::default(),
         }
     }
 
@@ -396,6 +424,7 @@ impl Panel {
             (Tab::Appearance, "Giao diện"),
             (Tab::Shortcuts, "Phím tắt"),
             (Tab::General, "Chung"),
+            (Tab::Library, "Lưu ảnh"),
         ];
         for (i, (tab, text)) in tabs.into_iter().enumerate() {
             let selected = tab == self.tab;
@@ -409,13 +438,14 @@ impl Panel {
             Tab::Appearance => Self::appearance(&mut b, s),
             Tab::Shortcuts => self.shortcuts(&mut b, s),
             Tab::General => self.general(&mut b, s),
+            Tab::Library => self.library(&mut b, s),
         }
 
         // Thanh chân trang (h = 64px).
         b.add(0.0, FOOTER, WIDTH, HEIGHT - FOOTER, None, Kind::Bar);
         b.rule(0.0, FOOTER, WIDTH);
         b.note(16.0, FOOTER + 20.0, "Tự động lưu · Áp dụng ngay");
-        if self.tab != Tab::General {
+        if !matches!(self.tab, Tab::General | Tab::Library) {
             b.add(492.0, FOOTER + 14.0, 200.0, 36.0, Some(Hit::Reset), Kind::Button("Khôi phục mặc định"));
         }
         b.add(700.0, FOOTER + 14.0, 116.0, 36.0, Some(Hit::CaptureNow), Kind::PrimaryButton("Chụp ngay"));
@@ -601,68 +631,120 @@ impl Panel {
             b.segment(x, y, 164.0, tool.name(), s.default_tool == tool, Hit::DefaultTool(tool));
         }
 
-        b.card(16.0, 308.0, 888.0, 144.0);
-        b.title(32.0, 316.0, "Thư mục lưu nhanh");
-        let folder = if s.save_folder.is_empty() { "Chưa chọn".to_string() } else { s.save_folder.clone() };
-        b.add(32.0, 346.0, 640.0, 32.0, None, Kind::Field { text: folder, active: false });
-        b.add(680.0, 346.0, 112.0, 32.0, Some(Hit::ChooseFolder), Kind::Button("Chọn…"));
-        b.add(800.0, 346.0, 88.0, 32.0, Some(Hit::ClearFolder), Kind::Button("Bỏ"));
-        b.note(32.0, 384.0, "Đã chọn thư mục thì nút Lưu ghi thẳng file PNG vào đó, không hỏi lại.");
-        b.toggle(
-            32.0,
-            412.0,
-            480.0,
-            "Tự lưu một bản vào thư mục này khi sao chép",
-            s.save_on_copy,
-            s.save_folder.is_empty(),
-            Hit::SaveOnCopy,
-        );
-
         // Thẻ 4: Phiên bản & tự động cập nhật.
-        b.card(16.0, 460.0, 888.0, 72.0);
+        b.card(16.0, 308.0, 888.0, 72.0);
         let left_w = 640.0;
-        let btn = (712.0, 478.0, 176.0, 36.0);
+        let btn = (712.0, 326.0, 176.0, 36.0);
         match &self.update {
             UpdateState::Idle => {
-                b.title_w(32.0, 466.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.note_w(32.0, 496.0, left_w, "Kiểm tra và cập nhật trực tiếp từ GitHub Releases.");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.note_w(32.0, 344.0, left_w, "Kiểm tra và cập nhật trực tiếp từ GitHub Releases.");
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::CheckUpdate), Kind::Button("Kiểm tra cập nhật"));
             }
             UpdateState::Checking => {
-                b.title_w(32.0, 466.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.note_w(32.0, 496.0, left_w, "Đang kiểm tra bản cập nhật mới…");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.note_w(32.0, 344.0, left_w, "Đang kiểm tra bản cập nhật mới…");
                 b.add(btn.0, btn.1, btn.2, btn.3, None, Kind::DisabledButton("Đang kiểm tra…"));
             }
             UpdateState::UpToDate => {
-                b.title_w(32.0, 466.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.note_w(32.0, 496.0, left_w, "Bạn đang dùng phiên bản mới nhất.");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.note_w(32.0, 344.0, left_w, "Bạn đang dùng phiên bản mới nhất.");
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::CheckUpdate), Kind::Button("Kiểm tra cập nhật"));
             }
             UpdateState::Available(info) => {
-                b.title_w(32.0, 466.0, left_w, format!("Phiên bản v{CURRENT_VERSION} · Có bản mới v{}", info.version));
-                b.note_w(32.0, 496.0, left_w, "Bấm Cập nhật ngay để tải và tự khởi động lại.");
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION} · Có bản mới v{}", info.version));
+                b.note_w(32.0, 344.0, left_w, "Bấm Cập nhật ngay để tải và tự khởi động lại.");
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::InstallUpdate), Kind::PrimaryButton("Cập nhật ngay"));
             }
             UpdateState::Downloading { version, percent } => {
-                b.title_w(32.0, 466.0, left_w, format!("Đang tải Chụp Nhanh v{version}… {percent}%"));
+                b.title_w(32.0, 314.0, left_w, format!("Đang tải Chụp Nhanh v{version}… {percent}%"));
                 let ratio = (*percent as f32 / 100.0).clamp(0.0, 1.0);
-                b.add(32.0, 502.0, left_w, 12.0, None, Kind::Slider { ratio, knob: false, stops: 0 });
+                b.add(32.0, 350.0, left_w, 12.0, None, Kind::Slider { ratio, knob: false, stops: 0 });
                 b.add(btn.0, btn.1, btn.2, btn.3, None, Kind::DisabledButton("Đang tải…"));
             }
             UpdateState::Installing { version } => {
-                b.title_w(32.0, 466.0, left_w, format!("Đang cài đặt v{version}…"));
-                b.note_w(32.0, 496.0, left_w, "Ứng dụng sẽ tự khởi động lại sau giây lát.");
+                b.title_w(32.0, 314.0, left_w, format!("Đang cài đặt v{version}…"));
+                b.note_w(32.0, 344.0, left_w, "Ứng dụng sẽ tự khởi động lại sau giây lát.");
                 b.add(btn.0, btn.1, btn.2, btn.3, None, Kind::DisabledButton("Đang cài đặt…"));
             }
             UpdateState::Error(msg) => {
-                b.title_w(32.0, 466.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
-                b.error_w(32.0, 496.0, left_w, msg.as_str());
+                b.title_w(32.0, 314.0, left_w, format!("Phiên bản v{CURRENT_VERSION}"));
+                b.error_w(32.0, 344.0, left_w, msg.as_str());
                 b.add(btn.0, btn.1, btn.2, btn.3, Some(Hit::CheckUpdate), Kind::Button("Kiểm tra lại"));
             }
         }
 
         if !self.message.is_empty() {
-            b.add(16.0, 544.0, 888.0, 32.0, None, Kind::Banner(self.message.clone()));
+            b.add(16.0, 392.0, 888.0, 32.0, None, Kind::Banner(self.message.clone()));
+        }
+    }
+
+    fn library(&self, b: &mut Builder, s: &Settings) {
+        b.card(16.0, 64.0, 888.0, 140.0);
+        b.title(32.0, 70.0, "Thư mục lưu nhanh");
+        let folder = if s.save_folder.is_empty() { "Chưa chọn".to_string() } else { s.save_folder.clone() };
+        b.add(32.0, 102.0, 640.0, 32.0, None, Kind::Field { text: folder, active: false });
+        b.add(680.0, 102.0, 112.0, 32.0, Some(Hit::ChooseFolder), Kind::Button("Chọn…"));
+        b.add(800.0, 102.0, 88.0, 32.0, Some(Hit::ClearFolder), Kind::Button("Bỏ"));
+        b.note(32.0, 138.0, "Nút Lưu ghi thẳng PNG vào đây, mỗi tháng một thư mục con (ví dụ 2027-01).");
+        b.toggle(32.0, 166.0, 480.0, "Tự lưu một bản khi sao chép", s.save_on_copy, s.save_folder.is_empty(), Hit::SaveOnCopy);
+
+        b.card(16.0, 212.0, 888.0, 376.0);
+        let total = self.gallery.files.len();
+        b.title(32.0, 220.0, format!("Ảnh đã lưu ({total})"));
+        if self.message.is_empty() {
+            b.note_w(232.0, 222.0, 340.0, "Bấm để mở · Chuột phải để chép");
+        } else {
+            b.note_w(232.0, 222.0, 340.0, self.message.clone());
+        }
+        let pages = total.div_ceil(PAGE).max(1);
+        if pages > 1 {
+            b.add(580.0, 220.0, 32.0, 32.0, Some(Hit::Page(-1)), Kind::Button("‹"));
+            b.text_widget(620.0, 220.0, 72.0, 32.0, format!("{}/{pages}", self.gallery.page + 1), false, true, false, NOTE);
+            b.add(696.0, 220.0, 32.0, 32.0, Some(Hit::Page(1)), Kind::Button("›"));
+        }
+        if !s.save_folder.is_empty() {
+            b.add(748.0, 220.0, 140.0, 32.0, Some(Hit::OpenFolder), Kind::Button("Mở thư mục"));
+        }
+        if self.gallery.thumbs.is_empty() {
+            let text = if s.save_folder.is_empty() {
+                "Chọn thư mục ở trên để lưu nhanh và xem lại ảnh tại đây."
+            } else {
+                "Chưa có ảnh nào trong thư mục này."
+            };
+            b.note(32.0, 272.0, text);
+        }
+        for (i, thumb) in self.gallery.thumbs.iter().enumerate() {
+            let x = 32.0 + (i % 4) as f32 * 216.0;
+            let y = 260.0 + (i / 4) as f32 * 162.0;
+            b.add(x, y, 208.0, 132.0, Some(Hit::Image(i)), Kind::Thumbnail(i));
+            let stem = thumb.saved.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            b.note_w(x, y + 134.0, 208.0, stem.strip_prefix("anh-chup_").unwrap_or(&stem).to_string());
+        }
+    }
+
+    /// Đọc lại thư mục lưu và tạo ảnh thu nhỏ cho trang đang xem (giữ lại ảnh đã tạo nếu file không đổi).
+    pub fn refresh_library(&mut self, folder: &str) {
+        let gallery = &mut self.gallery;
+        gallery.files = library::list(folder);
+        gallery.page = gallery.page.min(gallery.files.len().saturating_sub(1) / PAGE);
+        let mut old = std::mem::take(&mut gallery.thumbs);
+        gallery.thumbs = gallery.files.iter().skip(gallery.page * PAGE).take(PAGE).map(|saved| {
+            match old.iter().position(|t| t.saved == *saved) {
+                Some(i) => old.swap_remove(i),
+                None => Thumb {
+                    saved: saved.clone(),
+                    image: library::load(&saved.path).and_then(|full| library::shrink(&full)),
+                },
+            }
+        }).collect();
+    }
+
+    /// Đường dẫn của ảnh nằm dưới con trỏ (cho chuột phải).
+    pub fn image_at(&self, s: &Settings, p: Point) -> Option<PathBuf> {
+        match self.hit_at(s, p) {
+            Some(Hit::Image(i)) => self.gallery.thumbs.get(i).map(|t| t.saved.path.clone()),
+            _ => None,
         }
     }
 
@@ -763,6 +845,15 @@ impl Panel {
             Hit::Autostart => return Request::ToggleAutostart,
             Hit::DefaultTool(tool) => s.default_tool = tool,
             Hit::ChooseFolder => return Request::ChooseFolder,
+            Hit::OpenFolder => return Request::OpenFolder,
+            Hit::Image(i) => {
+                return self.gallery.thumbs.get(i).map_or(Request::None, |t| Request::OpenImage(t.saved.path.clone()));
+            }
+            Hit::Page(delta) => {
+                let last = self.gallery.files.len().saturating_sub(1) / PAGE;
+                self.gallery.page = (self.gallery.page as i32 + delta).clamp(0, last as i32) as usize;
+                return Request::None;
+            }
             Hit::ClearFolder => {
                 s.save_folder.clear();
                 s.save_on_copy = false;
@@ -824,7 +915,7 @@ impl Panel {
                 s.capture_hotkeys = d.capture_hotkeys;
                 s.bindings = d.bindings;
             }
-            Tab::General => {}
+            Tab::General | Tab::Library => {}
         }
     }
 
@@ -1207,6 +1298,24 @@ impl Panel {
                     }
                     stroke(target, rounded(a, 0.0), scale, border_c);
                 }
+                Kind::Thumbnail(i) => {
+                    boxed(target, pal.control, 6.0, 1.0, border_c);
+                    let Some(thumb) = self.gallery.thumbs.get(*i) else { continue };
+                    if let Some(image) = &thumb.image {
+                        let pad = 4.0 * scale;
+                        let (room_w, room_h) = (a.width() - 2.0 * pad, a.height() - 2.0 * pad);
+                        let ratio = (room_w / image.width() as f32).min(room_h / image.height() as f32).min(scale);
+                        let x = a.left + (a.width() - image.width() as f32 * ratio) / 2.0;
+                        let y = a.top + (a.height() - image.height() as f32 * ratio) / 2.0;
+                        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+                        target.draw_pixmap(0, 0, image.as_ref(), &paint, Transform::from_row(ratio, 0.0, 0.0, ratio, x, y), None);
+                    } else {
+                        centered(target, &fonts.regular, NOTE * scale, "Không đọc được ảnh", pal.muted);
+                    }
+                    if hovered || pressed {
+                        stroke(target, rounded(a, 6.0 * scale), 2.0 * scale, accent_text_c);
+                    }
+                }
                 Kind::Banner(message) => {
                     fill(target, rounded(a, 6.0 * scale), color_rgb(pal.banner_bg, 255));
                     let stripe = Area { right: a.left + 4.0 * scale, ..a };
@@ -1392,7 +1501,7 @@ mod tests {
             UpdateState::Installing { version: "0.8.0".into() },
             UpdateState::Error("Không thể kết nối tới GitHub, vui lòng thử lại sau.".into()),
         ];
-        for tab in [Tab::Tools, Tab::Appearance, Tab::Shortcuts, Tab::General] {
+        for tab in [Tab::Tools, Tab::Appearance, Tab::Shortcuts, Tab::General, Tab::Library] {
             let states: &[UpdateState] = if tab == Tab::General { &update_states } else { &update_states[..1] };
             for separate in [true, false] {
                 for system_dark in [false, true] {
@@ -1474,6 +1583,30 @@ mod tests {
             p.click(Some(Hit::RemoveColor(0)), &mut s);
         }
         assert_eq!(s.palette.len(), PALETTE_MIN);
+    }
+
+    #[test]
+    fn library_pages_through_saved_images() {
+        let root = std::env::temp_dir().join(format!("chupnhanh-panel-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("2027-01")).unwrap();
+        for i in 0..PAGE + 2 {
+            Pixmap::new(8, 8).unwrap().save_png(root.join(format!("2027-01/a{i}.png"))).unwrap();
+        }
+        let mut s = Settings { save_folder: root.to_string_lossy().into_owned(), ..Settings::default() };
+        let mut p = Panel::new(false);
+        p.tab = Tab::Library;
+        p.refresh_library(&s.save_folder);
+        assert_eq!(p.gallery.thumbs.len(), PAGE);
+        for w in p.layout(&s).iter().filter(|w| w.hit.is_some()) {
+            assert!(w.area.right <= WIDTH && w.area.bottom <= FOOTER || w.area.top >= FOOTER);
+            assert_eq!(p.hit_at(&s, center(w.area)), w.hit);
+        }
+        assert!(matches!(p.click(Some(Hit::Image(0)), &mut s), Request::OpenImage(_)));
+        p.click(Some(Hit::Page(5)), &mut s);
+        p.refresh_library(&s.save_folder);
+        assert_eq!(p.gallery.thumbs.len(), 2);
+        assert_eq!(p.click(Some(Hit::Image(7)), &mut s), Request::None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
