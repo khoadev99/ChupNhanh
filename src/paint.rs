@@ -423,6 +423,47 @@ pub fn word_range_at(text: &str, char_idx: usize) -> (usize, usize) {
     }
 }
 
+/// Cắt bo góc mềm (anti-aliased) trên 4 góc của Pixmap nguồn.
+pub fn round_corners(pixmap: &mut Pixmap, radius: f32) {
+    let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
+    let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+    if r <= 0.5 {
+        return;
+    }
+    let wi = pixmap.width() as usize;
+    let hi = pixmap.height() as usize;
+    let data = pixmap.data_mut();
+    let max_y = (r.ceil() as usize).min(hi / 2);
+    let max_x = (r.ceil() as usize).min(wi / 2);
+    for y in 0..max_y {
+        let fy = y as f32 + 0.5;
+        if fy >= r {
+            continue;
+        }
+        for x in 0..max_x {
+            let fx = x as f32 + 0.5;
+            if fx >= r {
+                continue;
+            }
+            let cov = (r + 0.5 - (r - fx).hypot(r - fy)).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                continue;
+            }
+            for (px, py) in [
+                (x, y),
+                (wi - 1 - x, y),
+                (x, hi - 1 - y),
+                (wi - 1 - x, hi - 1 - y),
+            ] {
+                let i = (py * wi + px) * 4;
+                for c in &mut data[i..i + 4] {
+                    *c = (*c as f32 * cov).round() as u8;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

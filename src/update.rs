@@ -590,4 +590,31 @@ mod tests {
             "https://github.com/khoadev99/ChupNhanh/releases/download/v0.7.0/ChupNhanh.exe"
         );
     }
+
+    #[test]
+    fn parse_github_release_rejects_untrusted_url_and_missing_exe() {
+        let untrusted = r#"{
+            "tag_name": "v0.10.0",
+            "html_url": "https://github.com/khoadev99/ChupNhanh/releases/tag/v0.10.0",
+            "assets": [
+                {
+                    "name": "ChupNhanh.exe",
+                    "browser_download_url": "https://evil.example.com/ChupNhanh.exe"
+                }
+            ]
+        }"#;
+        assert!(parse_github_release(untrusted).is_none());
+
+        let no_exe = r#"{
+            "tag_name": "v0.10.0",
+            "html_url": "https://github.com/khoadev99/ChupNhanh/releases/tag/v0.10.0",
+            "assets": [
+                {
+                    "name": "ChupNhanh_source.zip",
+                    "browser_download_url": "https://github.com/khoadev99/ChupNhanh/releases/download/v0.10.0/ChupNhanh_source.zip"
+                }
+            ]
+        }"#;
+        assert!(parse_github_release(no_exe).is_none());
+    }
 }

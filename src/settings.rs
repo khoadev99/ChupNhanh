@@ -857,4 +857,37 @@ mod tests {
         assert!(!round_tripped.1);
         assert_eq!(round_tripped.0.default_tool, Tool::Arrow);
     }
+
+    #[test]
+    fn v3_to_v4_migration_and_new_fields_round_trip() {
+        let (v3, migrated) = Settings::parse_with_migration("version=3\ndim=45\n");
+        assert!(!migrated);
+        assert!(!v3.ask_save_location);
+        assert_eq!(v3.record_fps, 60);
+        assert_eq!(v3.cursor_effects, CursorEffects::default());
+
+        let custom = Settings {
+            ask_save_location: true,
+            record_fps: 30,
+            cursor_effects: CursorEffects {
+                highlight: true,
+                big_cursor: true,
+                big_cursor_color: 4,
+                big_cursor_hand: true,
+                click_ring: true,
+                mouse_hud: true,
+                click_sound: true,
+                magnifier: true,
+            },
+            ..Settings::default()
+        };
+        let parsed = Settings::parse(&custom.serialize());
+        assert!(parsed.ask_save_location);
+        assert_eq!(parsed.record_fps, 30);
+        assert_eq!(parsed.cursor_effects, custom.cursor_effects);
+
+        let clamped = Settings::parse("record_fps=120\ncursor_effects=1,1,0,99,0,0,0,0\n");
+        assert_eq!(clamped.record_fps, 60);
+        assert_eq!(clamped.cursor_effects.big_cursor_color, 5);
+    }
 }

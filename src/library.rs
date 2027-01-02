@@ -106,17 +106,14 @@ fn media_kind_of(path: &Path) -> Option<MediaKind> {
     }
 }
 
-fn collect(folder: &Path, recurse_months: bool, out: &mut Vec<Saved>) {
+fn collect(folder: &Path, out: &mut Vec<Saved>) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            // Chỉ đi vào đúng các thư mục tháng do app tạo.
-            if recurse_months && path.file_name().and_then(|n| n.to_str()).is_some_and(is_month_folder) {
-                collect(&path, false, out);
-            }
-        } else if let Some(kind) = media_kind_of(&path) {
+        if !meta.is_dir()
+            && let Some(kind) = media_kind_of(&path)
+        {
             out.push(Saved {
                 path,
                 modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
@@ -125,16 +122,6 @@ fn collect(folder: &Path, recurse_months: bool, out: &mut Vec<Saved>) {
             });
         }
     }
-}
-
-/// Mọi ảnh PNG và video MP4 trong thư mục lưu (gồm các thư mục tháng), mới nhất trước.
-pub fn list(folder: &str) -> Vec<Saved> {
-    let mut out = Vec::new();
-    if !folder.is_empty() {
-        collect(Path::new(folder), true, &mut out);
-    }
-    out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
-    out
 }
 
 /// Liệt kê các thư mục tháng/năm có chứa ảnh hoặc video (mới nhất trước), kèm tổng số lượng và dung lượng.
@@ -165,7 +152,7 @@ pub fn list_folders(folder: &str) -> Vec<MonthGroup> {
                 continue;
             }
             let mut items = Vec::new();
-            collect(&path, false, &mut items);
+            collect(&path, &mut items);
             if items.is_empty() {
                 continue;
             }
@@ -210,7 +197,7 @@ pub fn list_in_folder(folder: &str, key: &str) -> Vec<Saved> {
     }
     let target = if key.is_empty() { Path::new(folder).to_path_buf() } else { Path::new(folder).join(key) };
     let mut out = Vec::new();
-    collect(&target, false, &mut out);
+    collect(&target, &mut out);
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
     out
 }
@@ -295,7 +282,13 @@ mod tests {
         std::fs::write(root.join("2027-01/quay.MP4"), b"fake").unwrap();
         write_png(&root.join("khac/an.png"), 4, 4);
         std::fs::write(root.join("ghi-chu.txt"), "x").unwrap();
-        let found = list(root.to_str().unwrap());
+        let folders = list_folders(root.to_str().unwrap());
+        let mut keys: Vec<_> = folders.iter().map(|g| g.key.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["", "2027-01"]);
+
+        let mut found = list_in_folder(root.to_str().unwrap(), "2027-01");
+        found.extend(list_in_folder(root.to_str().unwrap(), ""));
         let mut names: Vec<_> = found
             .iter()
             .map(|s| (s.path.file_name().unwrap().to_str().unwrap(), s.kind))
@@ -316,7 +309,8 @@ mod tests {
         let small = shrink(&big).unwrap();
         assert_eq!((small.width(), small.height()), (400, 100));
         assert!(load(&root.join("ghi-chu.txt")).is_none());
-        assert!(list("").is_empty());
+        assert!(list_folders("").is_empty());
+        assert!(list_in_folder("", "").is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

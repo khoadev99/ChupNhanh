@@ -18,8 +18,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{
-    ask_path, bitmap_info, blit, copy_to_clipboard, message_box, point_from, redraw, register_window_class,
-    save_png_bytes, save_to_folder, settings, system_dark_mode, toast_win, wide, with_app,
+    WDA_EXCLUDEFROMCAPTURE, ask_path, bitmap_info, blit, copy_to_clipboard, message_box, place_floating_bar,
+    point_from, redraw, register_window_class, save_png_bytes, save_to_folder, settings, system_dark_mode,
+    toast_win, wide, with_app,
 };
 
 const BORDER_CLASS: &str = "ChupNhanhScrollBorder";
@@ -126,6 +127,9 @@ pub(crate) fn start(rect: RECT, scale: f32) {
                 null(),
             )
         };
+        if !hwnd.is_null() {
+            unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+        }
         borders[i] = hwnd;
     }
 
@@ -139,13 +143,7 @@ pub(crate) fn start(rect: RECT, scale: f32) {
         }
         return;
     };
-    let bar_x = rect.left + ((w - bar_w) / 2).max(0);
-    let virt_bottom = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-    let bar_y = if rect.bottom + BORDER_THICK + 8 + bar_h <= virt_bottom {
-        rect.bottom + BORDER_THICK + 8
-    } else {
-        (rect.top - BORDER_THICK - 8 - bar_h).max(0)
-    };
+    let (bar_x, bar_y) = place_floating_bar(rect, bar_w, bar_h, BORDER_THICK);
     let bar = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -162,6 +160,9 @@ pub(crate) fn start(rect: RECT, scale: f32) {
             null(),
         )
     };
+    if !bar.is_null() {
+        unsafe { SetWindowDisplayAffinity(bar, WDA_EXCLUDEFROMCAPTURE) };
+    }
 
     let (dib_dc, dib_bmp, dib_old, dib_bits) = unsafe {
         let screen = GetDC(null_mut());

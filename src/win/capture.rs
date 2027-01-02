@@ -20,9 +20,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{
-    ask_path, auto_copy_done, bitmap_info, clipboard_text, collect_monitor, copy_to_clipboard, current_hotkey,
-    ensure_text_font, point_from, pressed, redraw, register_window_class, save_png_bytes, save_settings,
-    save_to_folder, schedule_auto_copy, settings, system_dark_mode, wide, with_app, LAST_SELECTION, SETTINGS,
+    DibSurface, ask_path, auto_copy_done, bitmap_info, clipboard_text, collect_monitor, copy_to_clipboard,
+    current_hotkey, ensure_text_font, point_from, pressed, redraw, register_window_class, save_png_bytes,
+    save_settings, save_to_folder, schedule_auto_copy, settings, system_dark_mode, wide, with_app,
+    LAST_SELECTION, SETTINGS,
 };
 use super::{message_box, pin, recorder, scroll_win, toast_win};
 
@@ -90,72 +91,6 @@ unsafe fn read_imm_string(api: &Imm32Api, himc: Himc, index: u32) -> Option<Stri
     }
     let units = (got as usize) / 2;
     Some(String::from_utf16_lossy(&buf[..units.min(buf.len())]))
-}
-
-struct DibSurface {
-    dc: HDC,
-    bmp: HBITMAP,
-    old_bmp: HGDIOBJ,
-    bits: *mut u8,
-    width: i32,
-    height: i32,
-}
-
-impl DibSurface {
-    unsafe fn new(width: i32, height: i32) -> Option<Self> {
-        unsafe {
-            let screen = GetDC(null_mut());
-            let dc = CreateCompatibleDC(screen);
-            let info = bitmap_info(width, -height);
-            let mut bits: *mut c_void = null_mut();
-            let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            ReleaseDC(null_mut(), screen);
-            if dc.is_null() || bmp.is_null() || bits.is_null() {
-                if !bmp.is_null() {
-                    DeleteObject(bmp);
-                }
-                if !dc.is_null() {
-                    DeleteDC(dc);
-                }
-                return None;
-            }
-            let old_bmp = SelectObject(dc, bmp);
-            Some(DibSurface {
-                dc,
-                bmp,
-                old_bmp,
-                bits: bits.cast::<u8>(),
-                width,
-                height,
-            })
-        }
-    }
-
-    unsafe fn upload_rect(&mut self, frame: &Pixmap, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let x0 = x0.clamp(0, self.width);
-        let y0 = y0.clamp(0, self.height);
-        let x1 = x1.clamp(x0, self.width);
-        let y1 = y1.clamp(y0, self.height);
-        let row_bytes = self.width as usize * 4;
-        let copy_bytes = (x1 - x0) as usize * 4;
-        let src = frame.data();
-        for y in y0..y1 {
-            let off = y as usize * row_bytes + x0 as usize * 4;
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr().add(off), self.bits.add(off), copy_bytes);
-            }
-        }
-    }
-}
-
-impl Drop for DibSurface {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old_bmp);
-            DeleteObject(self.bmp);
-            DeleteDC(self.dc);
-        }
-    }
 }
 
 struct Session {

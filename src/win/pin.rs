@@ -164,73 +164,55 @@ unsafe fn paint_pin(hwnd: HWND) {
             DeleteObject(brush);
         }
 
-        // Vẽ nút × khi di chuột qua và nhãn độ mờ tạm khi Ctrl+cuộn.
-        if pin.hover || pin.show_badge {
-            let mut overlay = match Pixmap::new(cw as u32, ch as u32) {
-                Some(p) => p,
-                None => return,
-            };
-            if pin.hover {
-                let btn = close_button_rect(cw);
-                let cx = (btn.left + btn.right) as f32 * 0.5;
-                let cy = (btn.top + btn.bottom) as f32 * 0.5;
-                fill(&mut overlay, paint::circle(Point { x: cx, y: cy }, 11.0), color(20, 22, 28, 220));
+        // Vẽ nút × khi di chuột qua và nhãn độ mờ tạm khi Ctrl+cuộn bằng bộ đệm nhỏ đúng kích thước.
+        if pin.hover {
+            let btn = close_button_rect(cw);
+            let bx0 = btn.left.max(0);
+            let by0 = btn.top.max(0);
+            let bw = (btn.right.min(cw) - bx0).max(0);
+            let bh = (btn.bottom.min(ch) - by0).max(0);
+            if bw > 0 && bh > 0 && let Some(mut icon) = Pixmap::new(bw as u32, bh as u32) {
+                let cx = (btn.left + btn.right) as f32 * 0.5 - bx0 as f32;
+                let cy = (btn.top + btn.bottom) as f32 * 0.5 - by0 as f32;
+                fill(&mut icon, paint::circle(Point { x: cx, y: cy }, 11.0), color(20, 22, 28, 220));
                 let d = 4.2;
                 let p1 = [Point { x: cx - d, y: cy - d }, Point { x: cx + d, y: cy + d }];
                 let p2 = [Point { x: cx + d, y: cy - d }, Point { x: cx - d, y: cy + d }];
-                stroke(&mut overlay, paint::polyline(&p1, false), 1.8, color(255, 255, 255, 255));
-                stroke(&mut overlay, paint::polyline(&p2, false), 1.8, color(255, 255, 255, 255));
-                // Vẽ thẳng nút × bằng alpha blend vào vùng nhỏ ở góc trên phải.
-                let bx0 = btn.left.max(0);
-                let by0 = btn.top.max(0);
-                let bx1 = btn.right.min(cw);
-                let by1 = btn.bottom.min(ch);
-                blit_alpha_region(dc, &overlay, bx0, by0, bx1, by1);
+                stroke(&mut icon, paint::polyline(&p1, false), 1.8, color(255, 255, 255, 255));
+                stroke(&mut icon, paint::polyline(&p2, false), 1.8, color(255, 255, 255, 255));
+                blit_alpha_pixmap(dc, &icon, bx0, by0);
             }
-            if pin.show_badge {
-                let pct = ((pin.opacity as f32 / 255.0) * 100.0).round() as u32;
-                let label = format!("{pct}%");
-                with_app(|app| {
-                    let fonts = app.fonts.borrow();
-                    let fsz = 14.0;
-                    let tw = paint::text_width(&fonts.bold, fsz, &label);
-                    let bw = (tw + 18.0).ceil() as i32;
-                    let bh = 28;
-                    let bx = (cw - bw) / 2;
-                    let by = (ch - bh) / 2;
-                    if bx >= 0 && by >= 0 {
-                        let area = Area {
-                            left: bx as f32,
-                            top: by as f32,
-                            right: (bx + bw) as f32,
-                            bottom: (by + bh) as f32,
-                        };
-                        let bg_rgb = paint::mix((20, 22, 28), settings().accent, 0.10);
-                        fill(&mut overlay, chupnhanh::render::rounded(area, 6.0), color(bg_rgb.0, bg_rgb.1, bg_rgb.2, 232));
-                        let ty = by as f32 + (bh as f32 - paint::line_height(&fonts.bold, fsz)) * 0.5;
-                        paint::text(&mut overlay, &fonts.bold, fsz, bx as f32 + 9.0, ty, &label, (250, 250, 255));
-                        blit_alpha_region(dc, &overlay, bx, by, (bx + bw).min(cw), (by + bh).min(ch));
-                    }
-                });
-            }
+        }
+        if pin.show_badge {
+            let pct = ((pin.opacity as f32 / 255.0) * 100.0).round() as u32;
+            let label = format!("{pct}%");
+            with_app(|app| {
+                let fonts = app.fonts.borrow();
+                let fsz = 14.0;
+                let tw = paint::text_width(&fonts.bold, fsz, &label);
+                let bw = (tw + 18.0).ceil() as i32;
+                let bh = 28;
+                let bx = (cw - bw) / 2;
+                let by = (ch - bh) / 2;
+                if bx >= 0 && by >= 0 && let Some(mut badge) = Pixmap::new(bw as u32, bh as u32) {
+                    let area = Area { left: 0.0, top: 0.0, right: bw as f32, bottom: bh as f32 };
+                    let bg_rgb = paint::mix((20, 22, 28), settings().accent, 0.10);
+                    fill(&mut badge, chupnhanh::render::rounded(area, 6.0), color(bg_rgb.0, bg_rgb.1, bg_rgb.2, 232));
+                    let ty = (bh as f32 - paint::line_height(&fonts.bold, fsz)) * 0.5;
+                    paint::text(&mut badge, &fonts.bold, fsz, 9.0, ty, &label, (250, 250, 255));
+                    blit_alpha_pixmap(dc, &badge, bx, by);
+                }
+            });
         }
     });
     unsafe { EndPaint(hwnd, &ps) };
 }
 
-fn blit_alpha_region(dc: HDC, overlay: &Pixmap, x0: i32, y0: i32, x1: i32, y1: i32) {
-    let w = x1 - x0;
-    let h = y1 - y0;
+fn blit_alpha_pixmap(dc: HDC, pix: &Pixmap, x0: i32, y0: i32) {
+    let w = pix.width() as i32;
+    let h = pix.height() as i32;
     if w <= 0 || h <= 0 {
         return;
-    }
-    let Some(mut crop) = Pixmap::new(w as u32, h as u32) else { return };
-    let src_stride = overlay.width() as usize * 4;
-    let dst_stride = w as usize * 4;
-    for y in 0..h as usize {
-        let so = (y0 as usize + y) * src_stride + x0 as usize * 4;
-        let do_ = y * dst_stride;
-        crop.data_mut()[do_..do_ + dst_stride].copy_from_slice(&overlay.data()[so..so + dst_stride]);
     }
     let info = bitmap_info(w, -h);
     unsafe {
@@ -239,7 +221,7 @@ fn blit_alpha_region(dc: HDC, overlay: &Pixmap, x0: i32, y0: i32, x1: i32, y1: i
         let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if !bmp.is_null() && !bits.is_null() {
             let old = SelectObject(mem, bmp);
-            std::ptr::copy_nonoverlapping(crop.data().as_ptr(), bits.cast::<u8>(), crop.data().len());
+            std::ptr::copy_nonoverlapping(pix.data().as_ptr(), bits.cast::<u8>(), pix.data().len());
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -330,36 +312,47 @@ unsafe extern "system" fn pin_procedure(hwnd: HWND, message: u32, wparam: WPARAM
             WM_MOUSEMOVE => {
                 let x = (lparam & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-                let move_to = with_pin(hwnd, |p| {
-                    if !p.hover {
+                let (move_to, entered) = with_pin(hwnd, |p| {
+                    let entered = if !p.hover {
                         p.hover = true;
                         redraw(hwnd);
-                    }
-                    if p.dragging {
+                        true
+                    } else {
+                        false
+                    };
+                    let move_to = if p.dragging {
                         let mut cur: POINT = zeroed();
                         GetCursorPos(&mut cur);
-                        return Some((
+                        Some((
                             p.drag_origin.x + cur.x - p.drag_cursor.x,
                             p.drag_origin.y + cur.y - p.drag_cursor.y,
-                        ));
-                    }
-                    None
+                        ))
+                    } else {
+                        None
+                    };
+                    (move_to, entered)
                 })
-                .flatten();
+                .unwrap_or((None, false));
                 if let Some((nx, ny)) = move_to {
                     SetWindowPos(hwnd, null_mut(), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
                 }
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                TrackMouseEvent(&mut tme);
+                if entered {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
                 let mut rc: RECT = zeroed();
                 GetClientRect(hwnd, &mut rc);
                 let btn = close_button_rect(rc.right - rc.left);
                 SetCursor(LoadCursorW(null_mut(), if in_rect(btn, x, y) { IDC_HAND } else { IDC_SIZEALL }));
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                with_pin(hwnd, |p| p.dragging = false);
                 return 0;
             }
             0x02A3 => {

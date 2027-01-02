@@ -851,11 +851,6 @@ impl Panel {
         }
     }
 
-    /// Đường dẫn của ảnh nằm dưới con trỏ (cho chuột phải).
-    pub fn image_at(&self, s: &Settings, p: Point) -> Option<PathBuf> {
-        self.media_at(s, p).map(|(path, _)| path)
-    }
-
     pub fn hit_at(&self, s: &Settings, p: Point) -> Option<Hit> {
         self.layout(s).iter().rev().find(|w| w.area.contains(p)).and_then(|w| w.hit)
     }
@@ -1443,7 +1438,7 @@ impl Panel {
                 }
                 Kind::Preview(preview) => {
                     if let Some(mut image) = render_preview(*preview, fonts, &pal, a.width() as u32, a.height() as u32, scale) {
-                        round_corners(&mut image, 6.0 * scale);
+                        paint::round_corners(&mut image, 6.0 * scale);
                         blit_at(target, &image, a.left, a.top);
                     }
                     stroke(target, rounded(a, 6.0 * scale), scale, border_c);
@@ -1622,42 +1617,6 @@ fn level_name(tool: Tool, level: usize) -> &'static str {
 /// Nét dùng cho hình minh hoạ trên nút kiểu.
 fn style_look(style: usize, color: Rgb) -> Look {
     Look { color, level: 0, line: 2.5, text_size: 16.0, style }
-}
-
-fn round_corners(pixmap: &mut Pixmap, radius: f32) {
-    let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
-    if r <= 0.5 {
-        return;
-    }
-    let wi = pixmap.width() as usize;
-    let hi = pixmap.height() as usize;
-    let data = pixmap.data_mut();
-    let max_y = (r.ceil() as usize).min(hi / 2);
-    let max_x = (r.ceil() as usize).min(wi / 2);
-    for y in 0..max_y {
-        for x in 0..max_x {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let dist = (r - fx).hypot(r - fy);
-            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
-            if cov >= 1.0 {
-                continue;
-            }
-            for (px, py) in [
-                (x, y),
-                (wi - 1 - x, y),
-                (x, hi - 1 - y),
-                (wi - 1 - x, hi - 1 - y),
-            ] {
-                let i = (py * wi + px) * 4;
-                data[i] = (data[i] as f32 * cov).round() as u8;
-                data[i + 1] = (data[i + 1] as f32 * cov).round() as u8;
-                data[i + 2] = (data[i + 2] as f32 * cov).round() as u8;
-                data[i + 3] = (data[i + 3] as f32 * cov).round() as u8;
-            }
-        }
-    }
 }
 
 fn blit_at(target: &mut Pixmap, image: &Pixmap, x: f32, y: f32) {

@@ -2,7 +2,6 @@
 //! không cướp focus (`WS_EX_NOACTIVATE`), không lọt vào ảnh chụp/video (`WDA_EXCLUDEFROMCAPTURE`).
 
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -11,20 +10,19 @@ use chupnhanh::library;
 use chupnhanh::toast::{OUTER_HEIGHT, OUTER_WIDTH, ToastHit, ToastKind, ToastModel};
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{
-    ask_path, bitmap_info, pin, point_from, refresh_library_if_open, register_window_class,
-    reveal_in_explorer, save_png_bytes, settings, shell_open, system_dark_mode, wide, with_app,
+    WDA_EXCLUDEFROMCAPTURE, ask_path, pin, point_from, refresh_library_if_open, register_window_class,
+    reveal_in_explorer, save_png_bytes, settings, shell_open, system_dark_mode, upload_layered_pixmap, wide,
+    with_app,
 };
 
 const TOAST_CLASS: &str = "ChupNhanhToast";
-const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
-const ULW_ALPHA_FLAG: u32 = 0x0000_0002;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const MA_NOACTIVATE_VAL: isize = 3;
 const TIMER_DISMISS: usize = 1;
@@ -196,33 +194,7 @@ fn paint_toast() {
             let fonts = app.fonts.borrow();
             s.model.render(&mut pix, &fonts, s.scale);
         });
-        unsafe {
-            let screen = GetDC(null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let info = bitmap_info(s.w, -s.h);
-            let mut bits: *mut c_void = null_mut();
-            let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if !bmp.is_null() && !bits.is_null() {
-                let old = SelectObject(mem, bmp);
-                std::ptr::copy_nonoverlapping(pix.data().as_ptr(), bits.cast::<u8>(), pix.data().len());
-                let dst = POINT { x: s.x, y: s.y };
-                let sz = SIZE { cx: s.w, cy: s.h };
-                let src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                UpdateLayeredWindow(s.hwnd, screen, &dst, &sz, mem, &src, 0, &blend, ULW_ALPHA_FLAG);
-                SelectObject(mem, old);
-            }
-            if !bmp.is_null() {
-                DeleteObject(bmp);
-            }
-            DeleteDC(mem);
-            ReleaseDC(null_mut(), screen);
-        }
+        unsafe { upload_layered_pixmap(s.hwnd, s.x, s.y, &pix) };
     });
 }
 

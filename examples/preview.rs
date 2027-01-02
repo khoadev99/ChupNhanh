@@ -202,10 +202,10 @@ fn render_tabs(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
     panel.tab = Tab::General;
     panel.message.clear();
     panel.update = UpdateState::Available(ReleaseInfo {
-        version: "0.9.0".into(),
-        tag: "v0.9.0".into(),
-        download_url: "https://github.com/khoadev99/ChupNhanh/releases/download/v0.9.0/ChupNhanh.exe".into(),
-        html_url: "https://github.com/khoadev99/ChupNhanh/releases/tag/v0.9.0".into(),
+        version: "0.10.0".into(),
+        tag: "v0.10.0".into(),
+        download_url: "https://github.com/khoadev99/ChupNhanh/releases/download/v0.10.0/ChupNhanh.exe".into(),
+        html_url: "https://github.com/khoadev99/ChupNhanh/releases/tag/v0.10.0".into(),
     });
     let mut image = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
     panel.render(&mut image, &settings, fonts, 1.0);

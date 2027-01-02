@@ -1,8 +1,15 @@
 # Chụp Nhanh
 
-App chụp màn hình, chụp cuộn & quay video cho Windows, viết bằng Rust (Win32 + tiny-skia). Phiên bản **0.9.0**.
+App chụp màn hình, chụp cuộn & quay video cho Windows, viết bằng Rust (Win32 + tiny-skia). Phiên bản **0.10.0**.
 
 Mã nguồn & phát hành: https://github.com/khoadev99/ChupNhanh
+
+## Sửa lỗi & tối ưu ở 0.10.0
+- **Sửa lỗi clipboard & đa màn hình**: chống race condition khi `auto_copy` chạy nền nén PNG song song với `Enter`/`Ctrl+C`; định vị thanh điều khiển chụp cuộn/quay video đúng trên màn hình phụ toạ độ âm (`SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`); bổ sung xử lý `WM_CAPTURECHANGED` cho ảnh ghim, thanh quay và lớp phủ vẽ.
+- **Sửa lỗi chụp cuộn**: ẩn thanh trạng thái và 4 viền khỏi ảnh chụp (`WDA_EXCLUDEFROMCAPTURE`); chỉ chốt header/footer cố định khi phát hiện dịch chuyển cuộn thật và bảo toàn footer khi chạm trần chiều cao hoặc mất dấu.
+- **Sửa lỗi quay video & WASAPI**: đồng bộ danh sách kiểu vẽ trực tiếp (`live_tool_styles`), nối kiểu `Kích thước` cho mũi tên, chốt chữ đang gõ & reset kiểu khi đổi công cụ, xoá chữ đang gõ khi bấm *Xoá tất cả*; xoá tệp `.mp4` hỏng / 0 khung hình khi lỗi hoặc dừng ngay; kiểm tra `channels == 0` / `src_rate == 0` trong WASAPI và nạp font trước khi gắn mouse hook.
+- **Tối ưu RAM & hiệu năng**: kính lúp video (`Ctrl`) chỉ copy vùng nhỏ quanh con trỏ thay vì cả khung hình; tái sử dụng `Pixmap` + `DibSurface` cho lớp phủ vẽ khi quay; ảnh ghim chỉ cấp phát bộ đệm nhỏ cho nút `×` và nhãn `%`; chỉ đăng ký `TrackMouseEvent` khi chuột mới đi vào ảnh ghim.
+- **Dọn mã & tách module**: gộp `round_corners` về `paint.rs`, dùng chung `DibSurface` & `upload_layered_pixmap`, xoá mã chết (`Panel::image_at`, `render::tooltip_box`, `library::list`, `RecordState::Stopped`, `double_click_ms`), tách `src/win/updater.rs` và `src/win/media.rs`, bổ sung unit test cho `scroll`, `video`, `update`, `settings`.
 
 ## Tính năng mới ở 0.9.0
 - **Hiệu năng & dung lượng**: chụp màn hình + làm mờ nền 1 lượt (SWAR), `DIBSection` bền vững chỉ `BitBlt` đúng vùng thay đổi (`RenderCache`), `auto_copy` chạy nền bất đồng bộ (gom thao tác 100ms), tối ưu kích thước binary (`opt-level = "s"`, `panic = "abort"`).

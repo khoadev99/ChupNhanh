@@ -180,7 +180,6 @@ pub struct MouseOverlayState {
     pub left_down: bool,
     pub right_down: bool,
     pub middle_down: bool,
-    pub double_click_ms: f32,
     pub ctrl_held: bool,
     pub ripples: Vec<ClickRipple>,
 }
@@ -191,17 +190,11 @@ impl MouseOverlayState {
             r.age_ms += dt_ms;
         }
         self.ripples.retain(|r| r.age_ms < 360.0);
-        if self.double_click_ms > 0.0 {
-            self.double_click_ms = (self.double_click_ms - dt_ms).max(0.0);
-        }
     }
 
-    pub fn push_click(&mut self, pos: Point, button: u8, is_double: bool) {
+    pub fn push_click(&mut self, pos: Point, button: u8) {
         self.pos = Some(pos);
         self.ripples.push(ClickRipple { pos, age_ms: 0.0, button });
-        if is_double {
-            self.double_click_ms = 350.0;
-        }
     }
 }
 
@@ -317,9 +310,6 @@ fn draw_mouse_hud(frame: &mut Pixmap, pos: Point, mouse: &MouseOverlayState, s: 
     let x = (pos.x + 24.0 * s).min(frame.width() as f32 - w - 4.0 * s);
     let y = (pos.y + 18.0 * s).min(frame.height() as f32 - h - 4.0 * s);
     let body = Area { left: x, top: y, right: x + w, bottom: y + h };
-    if mouse.double_click_ms > 0.0 {
-        stroke(frame, rounded(body.expanded(3.0 * s), 10.0 * s), 2.0 * s, color(253, 216, 53, 220));
-    }
     fill(frame, rounded(body, 8.0 * s), color(28, 28, 34, 225));
     let left_c = if mouse.left_down { color(229, 57, 53, 255) } else { color(72, 74, 88, 255) };
     let right_c = if mouse.right_down { color(37, 99, 235, 255) } else { color(72, 74, 88, 255) };
@@ -336,7 +326,25 @@ fn draw_video_magnifier(frame: &mut Pixmap, pos: Point, s: f32) {
     let cy = pos.y.round() as i32;
     let w = frame.width() as i32;
     let h = frame.height() as i32;
-    let snap = frame.data().to_vec();
+    if w <= 0 || h <= 0 || radius <= 0 {
+        return;
+    }
+    let half = radius / 2 + 1;
+    let sx0 = (cx - half).clamp(0, w - 1);
+    let sy0 = (cy - half).clamp(0, h - 1);
+    let sx1 = (cx + half).clamp(0, w - 1);
+    let sy1 = (cy + half).clamp(0, h - 1);
+    let sw = (sx1 - sx0 + 1) as usize;
+    let sh = (sy1 - sy0 + 1) as usize;
+    let mut snap = vec![0u8; sw * sh * 4];
+    let src_stride = w as usize * 4;
+    let dst_stride = sw * 4;
+    let data = frame.data();
+    for sy in 0..sh {
+        let so = (sy0 as usize + sy) * src_stride + sx0 as usize * 4;
+        let do_ = sy * dst_stride;
+        snap[do_..do_ + dst_stride].copy_from_slice(&data[so..so + dst_stride]);
+    }
     let dst = frame.data_mut();
     let r2 = radius * radius;
     for dy in -radius..=radius {
@@ -344,6 +352,7 @@ fn draw_video_magnifier(frame: &mut Pixmap, pos: Point, s: f32) {
         if ty < 0 || ty >= h {
             continue;
         }
+        let sy = (cy + dy / 2).clamp(sy0, sy1) - sy0;
         for dx in -radius..=radius {
             if dx * dx + dy * dy > r2 {
                 continue;
@@ -352,9 +361,8 @@ fn draw_video_magnifier(frame: &mut Pixmap, pos: Point, s: f32) {
             if tx < 0 || tx >= w {
                 continue;
             }
-            let sx = (cx + dx / 2).clamp(0, w - 1);
-            let sy = (cy + dy / 2).clamp(0, h - 1);
-            let si = ((sy * w + sx) * 4) as usize;
+            let sx = (cx + dx / 2).clamp(sx0, sx1) - sx0;
+            let si = (sy as usize * sw + sx as usize) * 4;
             let di = ((ty * w + tx) * 4) as usize;
             dst[di..di + 4].copy_from_slice(&snap[si..si + 4]);
         }
@@ -367,7 +375,15 @@ fn draw_video_magnifier(frame: &mut Pixmap, pos: Point, s: f32) {
 pub enum RecordState {
     Recording,
     Paused,
-    Stopped,
+}
+
+/// Các kiểu chú thích được hỗ trợ khi vẽ trực tiếp lúc quay video (bỏ kiểu kèm hộp chữ).
+pub fn live_tool_styles(tool: Tool) -> &'static [&'static str] {
+    match tool {
+        Tool::Arrow => &tool.styles()[..4],
+        Tool::Rectangle => &tool.styles()[..3],
+        _ => tool.styles(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,7 +538,7 @@ impl RecordToolbarState {
                 buttons.push((RecordHit::Width(i), make(rx, y1, cell)));
                 rx += cell;
             }
-            if tool.styles().len() > 1 {
+            if live_tool_styles(tool).len() > 1 {
                 dividers.push(mdiv(rx + 3.5 * scale, y1));
                 rx += div;
                 buttons.push((RecordHit::Style, make(rx, y1, 94.0 * scale)));
@@ -695,7 +711,7 @@ impl RecordToolbarState {
                     stroke(target, polyline(&[Point { x: cx - 6.0 * scale, y: cy }, Point { x: cx + 6.0 * scale, y: cy }], false), [1.5, 3.0, 5.0][i.min(2)] * scale, ink);
                 }
                 RecordHit::Style => {
-                    let name = self.active_tool.and_then(|t| t.styles().get(self.style).copied()).unwrap_or("Kiểu");
+                    let name = self.active_tool.and_then(|t| live_tool_styles(t).get(self.style).copied()).unwrap_or("Kiểu");
                     draw_mini_label(target, fonts, area, name, ink_rgb, scale);
                 }
             }
@@ -832,13 +848,21 @@ mod tests {
             Look { color: (0, 0, 0), level: 1, line: 2.0, text_size: 16.0, style: 1 },
             1.0,
         );
-        let fx = CursorEffects { highlight: true, click_ring: true, big_cursor: true, mouse_hud: true, ..CursorEffects::default() };
-        let mut mouse = MouseOverlayState::default();
-        mouse.push_click(Point { x: 120.0, y: 80.0 }, 0, false);
+        let fx = CursorEffects { highlight: true, click_ring: true, big_cursor: true, mouse_hud: true, magnifier: true, ..CursorEffects::default() };
+        let mut mouse = MouseOverlayState { ctrl_held: true, ..MouseOverlayState::default() };
+        mouse.push_click(Point { x: 120.0, y: 80.0 }, 0);
         composite_frame(&mut frame, &[blur], None, None, None, &fx, &mouse, &fonts, 1.0);
         // Vùng che đặc phải bị đổi thành màu đen trước khi mã hoá.
         let px = frame.pixel(40, 40).unwrap();
         assert_eq!((px.red(), px.green(), px.blue()), (0, 0, 0));
         assert_ne!(frame.data(), orig.as_slice());
+        // Kính lúp sát mép không panic.
+        mouse.pos = Some(Point { x: 0.0, y: 0.0 });
+        composite_frame(&mut frame, &[], None, None, None, &fx, &mouse, &fonts, 1.0);
+        mouse.pos = Some(Point { x: 199.0, y: 149.0 });
+        composite_frame(&mut frame, &[], None, None, None, &fx, &mouse, &fonts, 1.0);
+        assert!(!live_tool_styles(Tool::Arrow).contains(&"Kèm chữ"));
+        assert!(live_tool_styles(Tool::Arrow).contains(&"Kích thước"));
+        assert!(!live_tool_styles(Tool::Rectangle).contains(&"Kèm chữ"));
     }
 }

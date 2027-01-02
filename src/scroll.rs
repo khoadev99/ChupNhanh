@@ -74,8 +74,12 @@ impl ScrollStitcher {
 
         let (x0, x1) = sample_x_range(w);
 
-        // Nếu chưa phát hiện header/footer đứng yên, kiểm tra ngay khi khung thay đổi.
-        if !self.sticky_detected {
+        // Chỉ chốt header/footer đứng yên khi xác nhận được dịch chuyển cuộn thật,
+        // tránh khoá cứng vùng tĩnh nếu có con trỏ nhấp nháy hoặc video chạy ở giữa màn hình.
+        let mut cand_sticky: Option<(usize, usize)> = None;
+        let (band_start, band_end) = if self.sticky_detected {
+            (self.sticky_top, h.saturating_sub(self.sticky_bottom))
+        } else {
             let full_diff = region_mean_diff(&self.prev_frame, bgra, w, 0, h, x0, x1);
             if full_diff < 1.5 {
                 return StitchOutcome::NoChange;
@@ -94,24 +98,18 @@ impl ScrollStitcher {
                 bot += 1;
             }
             // Chỉ coi là sticky khi có tối thiểu 8px đứng yên liên tiếp để tránh nhiễu ngẫu nhiên.
-            self.sticky_top = if top >= 8 { top } else { 0 };
-            self.sticky_bottom = if bot >= 8 { bot } else { 0 };
-            self.sticky_detected = true;
-            if self.sticky_bottom > 0 && self.body_height > self.sticky_bottom {
-                let keep_rows = self.body_height - self.sticky_bottom;
-                self.body_rows.truncate(keep_rows * row_bytes);
-                self.body_height = keep_rows;
-            }
-        }
+            let st = if top >= 8 { top } else { 0 };
+            let sb = if bot >= 8 { bot } else { 0 };
+            cand_sticky = Some((st, sb));
+            (st, h.saturating_sub(sb))
+        };
 
-        let band_start = self.sticky_top;
-        let band_end = h.saturating_sub(self.sticky_bottom);
         if band_end <= band_start + MIN_SHIFT + 8 {
             return StitchOutcome::LostTrack;
         }
         let band_h = band_end - band_start;
 
-        if self.sticky_bottom > 0 {
+        if self.sticky_detected && self.sticky_bottom > 0 {
             self.last_footer.clear();
             self.last_footer.extend_from_slice(&bgra[band_end * row_bytes..h * row_bytes]);
         }
@@ -127,6 +125,18 @@ impl ScrollStitcher {
         }
 
         if let Some(dy) = find_downward_shift(&self.prev_frame, bgra, w, band_start, band_end, x0, x1, min_overlap) {
+            if let Some((st, sb)) = cand_sticky {
+                self.sticky_top = st;
+                self.sticky_bottom = sb;
+                self.sticky_detected = true;
+                if sb > 0 && self.body_height > sb {
+                    let keep_rows = self.body_height - sb;
+                    self.body_rows.truncate(keep_rows * row_bytes);
+                    self.body_height = keep_rows;
+                    self.last_footer.clear();
+                    self.last_footer.extend_from_slice(&bgra[band_end * row_bytes..h * row_bytes]);
+                }
+            }
             let max_body = (MAX_STITCH_HEIGHT as usize).saturating_sub(self.sticky_bottom);
             if self.body_height >= max_body {
                 return StitchOutcome::MaxHeightReached;
@@ -458,5 +468,63 @@ mod tests {
         let f_jump = slice_view(&page, w, 500, vh, 0, 0);
         assert_eq!(s.push_frame(&f0, w as u32, vh as u32), StitchOutcome::Initial);
         assert_eq!(s.push_frame(&f_jump, w as u32, vh as u32), StitchOutcome::LostTrack);
+    }
+
+    #[test]
+    fn blinking_region_before_scroll_does_not_lock_fake_sticky() {
+        let (w, h, vh) = (200usize, 500usize, 180usize);
+        let page = make_long_page(w, h);
+        let mut s = ScrollStitcher::new(w as u32, vh as u32);
+        let f0 = slice_view(&page, w, 0, vh, 0, 0);
+        assert_eq!(s.push_frame(&f0, w as u32, vh as u32), StitchOutcome::Initial);
+
+        // Chớp một vùng nhỏ ở giữa khung trước khi người dùng cuộn thật.
+        let mut blink = f0.clone();
+        for y in 70..110 {
+            for x in 40..160 {
+                let i = (y * w + x) * 4;
+                blink[i] = 255;
+                blink[i + 1] = 0;
+                blink[i + 2] = 255;
+            }
+        }
+        assert_eq!(s.push_frame(&blink, w as u32, vh as u32), StitchOutcome::LostTrack);
+
+        // Sau đó cuộn xuống thật (không có sticky header/footer) -> phải ghép đầy đủ.
+        let f1 = slice_view(&page, w, 45, vh, 0, 0);
+        assert_eq!(
+            s.push_frame(&f1, w as u32, vh as u32),
+            StitchOutcome::Stitched { added_rows: 45, total_height: 225 }
+        );
+        assert_eq!((s.sticky_top, s.sticky_bottom), (0, 0));
+        let out = s.finish().unwrap();
+        assert_eq!(out.data(), &page[..225 * w * 4]);
+    }
+
+    #[test]
+    fn max_height_reached_preserves_sticky_footer() {
+        let (w, vh, sb) = (64usize, 200usize, 16usize);
+        let step = 120usize;
+        let max_h = MAX_STITCH_HEIGHT as usize;
+        let page = make_long_page(w, max_h + 400);
+        let mut s = ScrollStitcher::new(w as u32, vh as u32);
+        let f0 = slice_view(&page, w, 0, vh, 0, sb);
+        assert_eq!(s.push_frame(&f0, w as u32, vh as u32), StitchOutcome::Initial);
+
+        let mut y = step;
+        let mut hit_max = false;
+        while y + vh <= max_h + 400 {
+            let f = slice_view(&page, w, y, vh, 0, sb);
+            if s.push_frame(&f, w as u32, vh as u32) == StitchOutcome::MaxHeightReached {
+                hit_max = true;
+                break;
+            }
+            y += step;
+        }
+        assert!(hit_max);
+        let out = s.finish().unwrap();
+        assert_eq!(out.height(), MAX_STITCH_HEIGHT);
+        let bot_row = (max_h - 1) * w * 4;
+        assert_eq!(&out.data()[bot_row..bot_row + 4], &[40, 42, 48, 255]);
     }
 }

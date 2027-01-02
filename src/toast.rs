@@ -261,7 +261,7 @@ impl ToastModel {
                 let ty = badge.top + (badge.height() - paint::line_height(&fonts.bold, tsz)) * 0.5;
                 paint::text(&mut pbox, &fonts.bold, tsz, badge.left + 6.0 * scale, ty, &tag, (255, 255, 255));
             }
-            round_corners(&mut pbox, 8.0 * scale);
+            paint::round_corners(&mut pbox, 8.0 * scale);
             target.draw_pixmap(
                 l.preview.left.round() as i32,
                 l.preview.top.round() as i32,
@@ -344,43 +344,6 @@ fn ellipsize(font: &ab_glyph::FontVec, size: f32, text: &str, max_w: f32) -> Str
     }
     s.push('…');
     s
-}
-
-/// Cắt bo góc mềm (anti-aliased) trên chính Pixmap nguồn.
-fn round_corners(pix: &mut Pixmap, radius: f32) {
-    let w = pix.width() as i32;
-    let h = pix.height() as i32;
-    let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5);
-    if r <= 0.5 {
-        return;
-    }
-    let data = pix.data_mut();
-    for y in 0..h {
-        let dy = if (y as f32 + 0.5) < r {
-            r - (y as f32 + 0.5)
-        } else if (y as f32 + 0.5) > h as f32 - r {
-            (y as f32 + 0.5) - (h as f32 - r)
-        } else {
-            continue;
-        };
-        for x in 0..w {
-            let dx = if (x as f32 + 0.5) < r {
-                r - (x as f32 + 0.5)
-            } else if (x as f32 + 0.5) > w as f32 - r {
-                (x as f32 + 0.5) - (w as f32 - r)
-            } else {
-                continue;
-            };
-            let dist = dx.hypot(dy);
-            let alpha = (r + 0.5 - dist).clamp(0.0, 1.0);
-            if alpha < 1.0 {
-                let i = ((y * w + x) * 4) as usize;
-                for c in &mut data[i..i + 4] {
-                    *c = (*c as f32 * alpha).round() as u8;
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

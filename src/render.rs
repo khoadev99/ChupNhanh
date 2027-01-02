@@ -1348,11 +1348,6 @@ fn hint(target: &mut Pixmap, editor: &Editor, fonts: &Fonts, dark: bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn tooltip_box(target: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, message: &str, size: f32, height: f32, s: f32) {
-    tooltip_box_themed(target, fonts, x, y, message, size, height, s, true, crate::settings::DEFAULT_MAGENTA);
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn tooltip_box_themed(
     target: &mut Pixmap,
     fonts: &Fonts,
