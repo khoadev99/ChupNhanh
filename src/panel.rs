@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
-use crate::library::{self, PAGE, Saved};
+use crate::library::{self, MediaKind, PAGE, Saved};
 use crate::editor::{Annotation, Area, Look, Point, Shape};
 use crate::paint::{self, Fonts, color_rgb, fill, fill_area, polyline, stroke};
 use crate::render::{self, contrast, draw_tool_icon, rounded};
@@ -14,17 +14,21 @@ use crate::update::{CURRENT_VERSION, UpdateState};
 pub const WIDTH: f32 = 920.0;
 pub const HEIGHT: f32 = 660.0;
 
-// Cỡ chữ (đơn vị px ở DPI 100%).
-const TEXT: f32 = 15.0;
-const TITLE: f32 = 16.0;
-const NOTE: f32 = 13.0;
+// Cỡ chữ (đơn vị px ở DPI 100%, đã tăng +1px để dễ đọc).
+const TEXT: f32 = 16.0;
+const TITLE: f32 = 17.0;
+const NOTE: f32 = 14.0;
 /// Bán kính núm kéo của thanh trượt.
 const KNOB: f32 = 9.0;
 const FOOTER: f32 = HEIGHT - 64.0;
 
-/// Màu nền chính của cửa sổ cài đặt (dùng chung với thanh tiêu đề Windows 11).
-pub fn window_bg(dark: bool) -> Rgb {
-    if dark { (18, 18, 22) } else { (242, 243, 247) }
+/// Màu nền chính của cửa sổ cài đặt (ngả nhẹ theo màu chủ đạo, dùng chung với thanh tiêu đề Windows 11).
+pub fn window_bg(dark: bool, accent: Rgb) -> Rgb {
+    if dark {
+        paint::mix((20, 21, 27), accent, 0.075)
+    } else {
+        paint::mix((240, 241, 245), accent, 0.055)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,12 +145,18 @@ pub enum Hit {
     ChooseFolder,
     ClearFolder,
     OpenFolder,
-    /// Ảnh thứ mấy trên trang đang xem.
+    /// Thư mục tháng trên trang đang xem.
+    LibraryFolder(usize),
+    /// Quay lại danh sách thư mục tháng.
+    LibraryBack,
+    /// Ảnh/video thứ mấy trên trang đang xem.
     Image(usize),
     Page(i32),
+    AskSaveLocation,
     SaveOnCopy,
     AutoCopy,
     RememberSelection,
+    RecordFps(u32),
     CheckUpdate,
     InstallUpdate,
     Reset,
@@ -178,6 +188,8 @@ struct UiPalette {
     control_pressed: Rgb,
     border: Rgb,
     control_border: Rgb,
+    hover_border: Rgb,
+    preview_bg: Rgb,
     text: Rgb,
     muted: Rgb,
     error_text: Rgb,
@@ -203,55 +215,59 @@ impl UiPalette {
             }
         };
         if dark {
-            let surface = (28, 28, 34);
-            let control = (39, 39, 48);
+            let surface = paint::mix((28, 29, 36), accent, 0.055);
+            let control = paint::mix((40, 41, 51), accent, 0.065);
             let selected_bg = paint::mix(surface, accent, 0.24);
             let banner_bg = paint::mix(surface, accent, 0.20);
             let accent_text = paint::text_on_bg(accent, selected_bg, true, 5.2);
             UiPalette {
-                bg: window_bg(true),
+                bg: window_bg(true, accent),
                 surface,
-                row_alt: (33, 33, 41),
+                row_alt: paint::mix((33, 34, 43), accent, 0.060),
                 control,
-                control_pressed: (30, 30, 38),
-                border: (52, 52, 64),
-                control_border: (102, 105, 126),
-                text: (242, 242, 247),
-                muted: (156, 158, 174),
+                control_pressed: paint::mix((31, 32, 41), accent, 0.08),
+                border: paint::mix((54, 56, 70), accent, 0.11),
+                control_border: paint::mix((104, 108, 128), accent, 0.08),
+                hover_border: paint::mix((142, 146, 168), accent, 0.16),
+                preview_bg: paint::mix((34, 35, 44), accent, 0.05),
+                text: paint::mix((240, 241, 246), accent, 0.03),
+                muted: paint::mix((158, 162, 178), accent, 0.04),
                 error_text: (252, 165, 165),
                 accent_fill: accent,
                 accent_fg,
                 accent_text,
                 selected_bg,
-                hover: paint::mix(surface, accent, 0.14),
-                hover_control: paint::mix(control, accent, 0.18),
+                hover: paint::mix(surface, (255, 255, 255), 0.06),
+                hover_control: paint::mix(control, (255, 255, 255), 0.08),
                 primary_hover: shift_primary(0.10),
                 primary_active: shift_primary(0.20),
                 banner_bg,
             }
         } else {
-            let surface = (252, 252, 254);
-            let control = (234, 235, 242);
-            let selected_bg = paint::mix(surface, accent, 0.11);
-            let banner_bg = paint::mix(surface, accent, 0.09);
+            let surface = paint::mix((248, 248, 252), accent, 0.032);
+            let control = paint::mix((232, 234, 242), accent, 0.050);
+            let selected_bg = paint::mix(surface, accent, 0.12);
+            let banner_bg = paint::mix(surface, accent, 0.10);
             let accent_text = paint::text_on_bg(accent, selected_bg, false, 5.2);
             UiPalette {
-                bg: window_bg(false),
+                bg: window_bg(false, accent),
                 surface,
-                row_alt: (246, 247, 251),
+                row_alt: paint::mix((242, 243, 248), accent, 0.040),
                 control,
-                control_pressed: (220, 222, 232),
-                border: (212, 215, 226),
-                control_border: (136, 141, 160),
-                text: (20, 20, 26),
-                muted: (86, 89, 102),
+                control_pressed: paint::mix((218, 221, 232), accent, 0.065),
+                border: paint::mix((208, 212, 224), accent, 0.10),
+                control_border: paint::mix((130, 136, 156), accent, 0.08),
+                hover_border: paint::mix((98, 104, 126), accent, 0.18),
+                preview_bg: paint::mix((246, 247, 251), accent, 0.035),
+                text: paint::mix((20, 21, 28), accent, 0.045),
+                muted: paint::mix((82, 86, 100), accent, 0.045),
                 error_text: (185, 28, 28),
                 accent_fill: accent,
                 accent_fg,
                 accent_text,
                 selected_bg,
-                hover: paint::mix(surface, accent, 0.08),
-                hover_control: paint::mix(control, accent, 0.12),
+                hover: paint::mix(surface, (0, 0, 0), 0.045),
+                hover_control: paint::mix(control, (0, 0, 0), 0.06),
                 primary_hover: shift_primary(0.14),
                 primary_active: shift_primary(0.24),
                 banner_bg,
@@ -273,6 +289,8 @@ enum Kind {
     /// Nút chọn kiểu: hình minh hoạ vẽ bằng đúng bộ vẽ của app, kèm tên.
     StyleOption { tool: Tool, style: usize, selected: bool },
     Preview(Preview),
+    /// Thẻ thư mục tháng/năm trên trang đang xem.
+    FolderCard(usize),
     /// Ô ảnh đã lưu, đánh số trong trang.
     Thumbnail(usize),
     Button(&'static str),
@@ -301,9 +319,11 @@ struct Thumb {
     image: Option<Pixmap>,
 }
 
-/// Thư viện ảnh của thư mục lưu nhanh.
+/// Thư viện ảnh/video của thư mục lưu nhanh (mặc định xem theo thư mục tháng/năm).
 #[derive(Default)]
 struct Gallery {
+    folders: Vec<library::MonthGroup>,
+    open_folder: Option<String>,
     files: Vec<Saved>,
     page: usize,
     thumbs: Vec<Thumb>,
@@ -458,11 +478,14 @@ impl Panel {
         b.card(16.0, 64.0, 888.0, 482.0);
         b.title(32.0, 72.0, "Công cụ");
         if separate {
-            b.title(196.0, 72.0, "Màu");
-            b.title(244.0, 72.0, "Độ dày / cỡ");
+            b.title(182.0, 72.0, "Màu");
+            b.title(232.0, 72.0, "Độ dày / cỡ");
+            b.title(434.0, 72.0, "Kiểu");
+            b.title(742.0, 72.0, "Xem trước");
+        } else {
+            b.title(220.0, 72.0, "Kiểu");
+            b.title(620.0, 72.0, "Xem trước");
         }
-        b.title(460.0, 72.0, "Kiểu");
-        b.title(756.0, 72.0, "Xem trước");
         b.rule(32.0, 102.0, 856.0);
 
         for (row, tool) in Tool::ALL.into_iter().skip(1).enumerate() {
@@ -474,19 +497,29 @@ impl Panel {
             let level = if separate { setting.width } else { s.common_width };
             let color = if separate { setting.color } else { s.common_color };
             b.add(32.0, y + 13.0, 20.0, 20.0, None, Kind::ToolIcon(tool));
-            b.label(60.0, y + 7.0, tool.name());
+            let label_w = if separate { 116.0 } else { 150.0 };
+            b.text_widget(60.0, y + 7.0, label_w, 32.0, tool.name(), false, false, false, TEXT);
             // "Làm mờ" chỉ dùng màu khi che đặc.
             let has_color = tool != Tool::Pixelate || setting.style == 1;
-            if separate {
+            let (style_x, style_w, style_step, preview_x, preview_w) = if separate {
                 if has_color {
-                    b.swatch(196.0, y + 7.0, setting.color, false, Hit::Color(ColorTarget::Tool(tool)));
+                    b.swatch(182.0, y + 7.0, setting.color, false, Hit::Color(ColorTarget::Tool(tool)));
                 }
-                b.slider(240.0, y + 7.0, 144.0, SliderId::ToolWidth(tool), s);
-                b.label(394.0, y + 7.0, level_name(tool, level));
-            }
+                b.slider(224.0, y + 7.0, 138.0, SliderId::ToolWidth(tool), s);
+                b.text_widget(370.0, y + 7.0, 56.0, 32.0, level_name(tool, level), false, false, false, TEXT);
+                (434.0, 56.0, 60.0, 742.0, 146.0)
+            } else {
+                (220.0, 70.0, 76.0, 620.0, 268.0)
+            };
             for (i, _) in tool.styles().iter().enumerate() {
-                b.add(460.0 + i as f32 * 72.0, y + 1.0, 68.0, 44.0, Some(Hit::ToolStyle(tool, i)),
-                    Kind::StyleOption { tool, style: i, selected: setting.style == i });
+                b.add(
+                    style_x + i as f32 * style_step,
+                    y + 1.0,
+                    style_w,
+                    44.0,
+                    Some(Hit::ToolStyle(tool, i)),
+                    Kind::StyleOption { tool, style: i, selected: setting.style == i },
+                );
             }
             let look = Look {
                 color,
@@ -495,18 +528,18 @@ impl Panel {
                 text_size: s.text_sizes[level] as f32,
                 style: setting.style,
             };
-            b.preview(752.0, y + 2.0, 140.0, 42.0, Preview::Tool { tool, look });
+            b.preview(preview_x, y + 3.0, preview_w, 40.0, Preview::Tool { tool, look });
         }
 
         b.card(16.0, 552.0, 888.0, 40.0);
         if separate {
-            b.toggle(32.0, 556.0, 420.0, "Mỗi công cụ dùng màu & độ dày riêng", true, false, Hit::Separate);
+            b.toggle(32.0, 556.0, 460.0, "Mỗi công cụ dùng màu & độ dày riêng", true, false, Hit::Separate);
         } else {
-            b.toggle(32.0, 556.0, 240.0, "Màu & độ dày riêng", false, false, Hit::Separate);
-            b.label(320.0, 556.0, "Dùng chung:");
-            b.swatch(420.0, 556.0, s.common_color, false, Hit::Color(ColorTarget::Common));
-            b.slider(468.0, 556.0, 200.0, SliderId::CommonWidth, s);
-            b.label(680.0, 556.0, level_name(Tool::Pen, s.common_width));
+            b.toggle(32.0, 556.0, 250.0, "Màu & độ dày riêng", false, false, Hit::Separate);
+            b.label(318.0, 556.0, "Dùng chung:");
+            b.swatch(426.0, 556.0, s.common_color, false, Hit::Color(ColorTarget::Common));
+            b.slider(472.0, 556.0, 200.0, SliderId::CommonWidth, s);
+            b.label(684.0, 556.0, level_name(Tool::Pen, s.common_width));
         }
     }
 
@@ -574,23 +607,23 @@ impl Panel {
         }
     }
 
-    fn field(&self, b: &mut Builder, x: f32, y: f32, width: f32, slot: Slot, value: Hotkey) {
+    fn field(&self, b: &mut Builder, x: f32, y: f32, width: f32, height: f32, slot: Slot, value: Hotkey) {
         let active = self.recording == Some(slot);
         let text = if active { "Nhấn phím…".to_string() } else { value.label() };
-        b.add(x, y, width, 28.0, Some(Hit::Record(slot)), Kind::Field { text, active });
+        b.add(x, y, width, height, Some(Hit::Record(slot)), Kind::Field { text, active });
     }
 
     fn shortcuts(&self, b: &mut Builder, s: &Settings) {
-        b.card(16.0, 64.0, 888.0, 128.0);
+        b.card(16.0, 64.0, 888.0, 126.0);
         b.title(32.0, 72.0, "Chụp màn hình (tự ưu tiên cao hơn Windows qua hook khi cần)");
         for i in 0..2 {
             let x = 32.0 + i as f32 * 436.0;
-            b.label(x, 108.0, format!("Phím {}", i + 1));
-            self.field(b, x + 136.0, 108.0, 260.0, Slot::Capture(i), s.capture_hotkeys[i]);
+            b.label(x, 106.0, format!("Phím {}", i + 1));
+            self.field(b, x + 136.0, 108.0, 260.0, 28.0, Slot::Capture(i), s.capture_hotkeys[i]);
         }
         b.toggle(
             32.0,
-            150.0,
+            148.0,
             640.0,
             "Đặt Win+Shift+S làm phím chụp mặc định (ưu tiên hơn Snip & Sketch)",
             s.capture_hotkeys.contains(&Hotkey::WIN_SHIFT_S),
@@ -598,21 +631,21 @@ impl Panel {
             Hit::UseWinShiftS,
         );
 
-        b.card(16.0, 200.0, 888.0, 300.0);
-        b.title(32.0, 208.0, "Khi đang chụp");
+        b.card(16.0, 198.0, 888.0, 314.0);
+        b.title(32.0, 204.0, "Khi đang chụp");
         for (i, command) in Command::all().into_iter().enumerate() {
-            let x = 32.0 + (i / 7) as f32 * 436.0;
-            let y = 242.0 + (i % 7) as f32 * 36.0;
-            b.label(x, y, command.name());
-            self.field(b, x + 136.0, y, 260.0, Slot::Binding(command), s.bindings[command.index()]);
+            let x = 32.0 + (i / 9) as f32 * 436.0;
+            let y = 236.0 + (i % 9) as f32 * 30.0;
+            b.text_widget(x, y, 130.0, 26.0, command.name(), false, false, false, TEXT);
+            self.field(b, x + 136.0, y, 260.0, 26.0, Slot::Binding(command), s.bindings[command.index()]);
         }
 
         if !self.message.is_empty() {
-            b.add(16.0, 508.0, 888.0, 34.0, None, Kind::Banner(self.message.clone()));
-            b.note(20.0, 552.0, "Bấm ô rồi nhấn tổ hợp (kể cả Win+Shift+S) · Backspace: bỏ gán · Esc: huỷ.");
+            b.add(16.0, 518.0, 888.0, 30.0, None, Kind::Banner(self.message.clone()));
+            b.note(20.0, 556.0, "Giữ Ctrl: kính lúp/canh 1px · Ctrl+Kéo: nhân bản · Alt+P: tạm dừng quay.");
         } else {
-            b.note(20.0, 516.0, "Bấm vào ô rồi nhấn tổ hợp phím (hỗ trợ cả Win+Shift+S, PrtSc). Backspace: bỏ gán. Esc: huỷ.");
-            b.note(20.0, 546.0, "Cố định: Ctrl+A chọn hết · Lăn chuột đổi nét · Delete xoá hình · Ctrl+Enter chép ngay.");
+            b.note(20.0, 520.0, "Bấm vào ô rồi nhấn tổ hợp phím (kể cả Win+Shift+S, PrtSc). Backspace: bỏ gán · Esc: huỷ.");
+            b.note(20.0, 552.0, "Giữ Ctrl: kính lúp & đi chậm · Ctrl+Kéo: nhân bản hình · Alt+P: tạm dừng quay · Ctrl+Enter: chép ngay.");
         }
     }
 
@@ -674,8 +707,16 @@ impl Panel {
             }
         }
 
+        // Thẻ 5: Cấu hình quay video MP4.
+        b.card(16.0, 388.0, 888.0, 64.0);
+        b.title(32.0, 406.0, "Quay video (MP4)");
+        b.label(210.0, 404.0, "Tốc độ khung hình:");
+        b.segment(380.0, 404.0, 120.0, "30 fps", s.record_fps == 30, Hit::RecordFps(30));
+        b.segment(512.0, 404.0, 120.0, "60 fps", s.record_fps == 60, Hit::RecordFps(60));
+        b.note(650.0, 408.0, "Alt+P: tạm dừng/quay tiếp");
+
         if !self.message.is_empty() {
-            b.add(16.0, 392.0, 888.0, 32.0, None, Kind::Banner(self.message.clone()));
+            b.add(16.0, 460.0, 888.0, 32.0, None, Kind::Banner(self.message.clone()));
         }
     }
 
@@ -686,66 +727,133 @@ impl Panel {
         b.add(32.0, 102.0, 640.0, 32.0, None, Kind::Field { text: folder, active: false });
         b.add(680.0, 102.0, 112.0, 32.0, Some(Hit::ChooseFolder), Kind::Button("Chọn…"));
         b.add(800.0, 102.0, 88.0, 32.0, Some(Hit::ClearFolder), Kind::Button("Bỏ"));
-        b.note(32.0, 138.0, "Nút Lưu ghi thẳng PNG vào đây, mỗi tháng một thư mục con (ví dụ 2027-01).");
-        b.toggle(32.0, 166.0, 480.0, "Tự lưu một bản khi sao chép", s.save_on_copy, s.save_folder.is_empty(), Hit::SaveOnCopy);
+        b.note(32.0, 138.0, "Nút Lưu ghi thẳng PNG/MP4 vào đây, mỗi tháng một thư mục con (ví dụ 2027-01).");
+        b.toggle(32.0, 166.0, 380.0, "Tự lưu một bản khi sao chép", s.save_on_copy, s.save_folder.is_empty(), Hit::SaveOnCopy);
+        b.toggle(436.0, 166.0, 440.0, "Hỏi nơi lưu mỗi lần bấm Lưu", s.ask_save_location, false, Hit::AskSaveLocation);
 
         b.card(16.0, 212.0, 888.0, 376.0);
-        let total = self.gallery.files.len();
-        b.title(32.0, 220.0, format!("Ảnh đã lưu ({total})"));
-        if self.message.is_empty() {
-            b.note_w(232.0, 222.0, 340.0, "Bấm để mở · Chuột phải để chép");
+        if let Some(open_key) = &self.gallery.open_folder {
+            let group = self.gallery.folders.iter().find(|g| g.key == *open_key);
+            let label = group.map(|g| g.label.clone()).unwrap_or_else(|| library::format_month_label(open_key));
+            let total_bytes: u64 = self.gallery.files.iter().map(|f| f.size).sum();
+            let total = self.gallery.files.len();
+            b.add(32.0, 220.0, 112.0, 32.0, Some(Hit::LibraryBack), Kind::Button("← Quay lại"));
+            let header = format!("{label} ({total} tệp · {})", library::format_size(total_bytes));
+            b.title_w(156.0, 222.0, 416.0, header);
+            let pages = total.div_ceil(PAGE).max(1);
+            if pages > 1 {
+                b.add(580.0, 220.0, 32.0, 32.0, Some(Hit::Page(-1)), Kind::Button("‹"));
+                b.text_widget(620.0, 220.0, 72.0, 32.0, format!("{}/{pages}", self.gallery.page + 1), false, true, false, NOTE);
+                b.add(696.0, 220.0, 32.0, 32.0, Some(Hit::Page(1)), Kind::Button("›"));
+            }
+            if !s.save_folder.is_empty() {
+                b.add(748.0, 220.0, 140.0, 32.0, Some(Hit::OpenFolder), Kind::Button("Mở thư mục"));
+            }
+            if self.gallery.thumbs.is_empty() {
+                b.note(32.0, 272.0, "Thư mục này chưa có ảnh hoặc video nào.");
+            }
+            for (i, thumb) in self.gallery.thumbs.iter().enumerate() {
+                let x = 32.0 + (i % 4) as f32 * 216.0;
+                let y = 262.0 + (i / 4) as f32 * 160.0;
+                b.add(x, y, 208.0, 112.0, Some(Hit::Image(i)), Kind::Thumbnail(i));
+                let stem = thumb.saved.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let kind_label = match thumb.saved.kind {
+                    MediaKind::Image => "PNG",
+                    MediaKind::Video => "MP4",
+                };
+                b.text_widget(x, y + 115.0, 208.0, 20.0, stem, false, false, false, 13.0);
+                let meta = format!("{} · {kind_label}", library::format_size(thumb.saved.size));
+                b.text_widget(x, y + 134.0, 208.0, 18.0, meta, false, true, false, 12.5);
+            }
         } else {
-            b.note_w(232.0, 222.0, 340.0, self.message.clone());
-        }
-        let pages = total.div_ceil(PAGE).max(1);
-        if pages > 1 {
-            b.add(580.0, 220.0, 32.0, 32.0, Some(Hit::Page(-1)), Kind::Button("‹"));
-            b.text_widget(620.0, 220.0, 72.0, 32.0, format!("{}/{pages}", self.gallery.page + 1), false, true, false, NOTE);
-            b.add(696.0, 220.0, 32.0, 32.0, Some(Hit::Page(1)), Kind::Button("›"));
-        }
-        if !s.save_folder.is_empty() {
-            b.add(748.0, 220.0, 140.0, 32.0, Some(Hit::OpenFolder), Kind::Button("Mở thư mục"));
-        }
-        if self.gallery.thumbs.is_empty() {
-            let text = if s.save_folder.is_empty() {
-                "Chọn thư mục ở trên để lưu nhanh và xem lại ảnh tại đây."
+            let total = self.gallery.folders.len();
+            b.title(32.0, 222.0, format!("Thư mục theo tháng ({total})"));
+            if self.message.is_empty() {
+                b.note_w(268.0, 224.0, 304.0, "Bấm thư mục để xem ảnh & video");
             } else {
-                "Chưa có ảnh nào trong thư mục này."
-            };
-            b.note(32.0, 272.0, text);
-        }
-        for (i, thumb) in self.gallery.thumbs.iter().enumerate() {
-            let x = 32.0 + (i % 4) as f32 * 216.0;
-            let y = 260.0 + (i / 4) as f32 * 162.0;
-            b.add(x, y, 208.0, 132.0, Some(Hit::Image(i)), Kind::Thumbnail(i));
-            let stem = thumb.saved.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            b.note_w(x, y + 134.0, 208.0, stem.strip_prefix("anh-chup_").unwrap_or(&stem).to_string());
+                b.note_w(268.0, 224.0, 304.0, self.message.clone());
+            }
+            let pages = total.div_ceil(PAGE).max(1);
+            if pages > 1 {
+                b.add(580.0, 220.0, 32.0, 32.0, Some(Hit::Page(-1)), Kind::Button("‹"));
+                b.text_widget(620.0, 220.0, 72.0, 32.0, format!("{}/{pages}", self.gallery.page + 1), false, true, false, NOTE);
+                b.add(696.0, 220.0, 32.0, 32.0, Some(Hit::Page(1)), Kind::Button("›"));
+            }
+            if !s.save_folder.is_empty() {
+                b.add(748.0, 220.0, 140.0, 32.0, Some(Hit::OpenFolder), Kind::Button("Mở thư mục"));
+            }
+            if self.gallery.folders.is_empty() {
+                let text = if s.save_folder.is_empty() {
+                    "Chọn thư mục ở trên để lưu nhanh và xem lại ảnh/video tại đây."
+                } else {
+                    "Chưa có ảnh hoặc video nào trong thư mục này."
+                };
+                b.note(32.0, 272.0, text);
+            }
+            let start = self.gallery.page * PAGE;
+            for i in 0..self.gallery.folders.len().saturating_sub(start).min(PAGE) {
+                let x = 32.0 + (i % 4) as f32 * 216.0;
+                let y = 264.0 + (i / 4) as f32 * 156.0;
+                b.add(x, y, 208.0, 148.0, Some(Hit::LibraryFolder(i)), Kind::FolderCard(start + i));
+            }
         }
     }
 
-    /// Đọc lại thư mục lưu và tạo ảnh thu nhỏ cho trang đang xem (giữ lại ảnh đã tạo nếu file không đổi).
+    /// Thư mục đang hiển thị ở tab Lưu ảnh (dùng cho nút "Mở thư mục").
+    pub fn active_library_folder(&self, s: &Settings) -> PathBuf {
+        if s.save_folder.is_empty() {
+            return PathBuf::new();
+        }
+        match &self.gallery.open_folder {
+            Some(key) if !key.is_empty() => PathBuf::from(&s.save_folder).join(key),
+            _ => PathBuf::from(&s.save_folder),
+        }
+    }
+
+    /// Đọc lại danh sách thư mục tháng hoặc tệp bên trong thư mục đang mở.
     pub fn refresh_library(&mut self, folder: &str) {
         let gallery = &mut self.gallery;
-        gallery.files = library::list(folder);
-        gallery.page = gallery.page.min(gallery.files.len().saturating_sub(1) / PAGE);
-        let mut old = std::mem::take(&mut gallery.thumbs);
-        gallery.thumbs = gallery.files.iter().skip(gallery.page * PAGE).take(PAGE).map(|saved| {
-            match old.iter().position(|t| t.saved == *saved) {
-                Some(i) => old.swap_remove(i),
-                None => Thumb {
-                    saved: saved.clone(),
-                    image: library::load(&saved.path).and_then(|full| library::shrink(&full)),
-                },
-            }
-        }).collect();
+        gallery.folders = library::list_folders(folder);
+        if let Some(open_key) = &gallery.open_folder
+            && !gallery.folders.iter().any(|g| g.key == *open_key)
+        {
+            gallery.open_folder = None;
+        }
+        if let Some(open_key) = gallery.open_folder.clone() {
+            gallery.files = library::list_in_folder(folder, &open_key);
+            gallery.page = gallery.page.min(gallery.files.len().saturating_sub(1) / PAGE);
+            let mut old = std::mem::take(&mut gallery.thumbs);
+            gallery.thumbs = gallery.files.iter().skip(gallery.page * PAGE).take(PAGE).map(|saved| {
+                match old.iter().position(|t| t.saved == *saved) {
+                    Some(i) => old.swap_remove(i),
+                    None => Thumb {
+                        saved: saved.clone(),
+                        image: if saved.kind == MediaKind::Image {
+                            library::load(&saved.path).and_then(|full| library::shrink(&full))
+                        } else {
+                            None
+                        },
+                    },
+                }
+            }).collect();
+        } else {
+            gallery.files.clear();
+            gallery.thumbs.clear();
+            gallery.page = gallery.page.min(gallery.folders.len().saturating_sub(1) / PAGE);
+        }
+    }
+
+    /// Đường dẫn và loại tệp (PNG/MP4) dưới con trỏ (cho chuột phải).
+    pub fn media_at(&self, s: &Settings, p: Point) -> Option<(PathBuf, MediaKind)> {
+        match self.hit_at(s, p) {
+            Some(Hit::Image(i)) => self.gallery.thumbs.get(i).map(|t| (t.saved.path.clone(), t.saved.kind)),
+            _ => None,
+        }
     }
 
     /// Đường dẫn của ảnh nằm dưới con trỏ (cho chuột phải).
     pub fn image_at(&self, s: &Settings, p: Point) -> Option<PathBuf> {
-        match self.hit_at(s, p) {
-            Some(Hit::Image(i)) => self.gallery.thumbs.get(i).map(|t| t.saved.path.clone()),
-            _ => None,
-        }
+        self.media_at(s, p).map(|(path, _)| path)
     }
 
     pub fn hit_at(&self, s: &Settings, p: Point) -> Option<Hit> {
@@ -846,18 +954,44 @@ impl Panel {
             Hit::DefaultTool(tool) => s.default_tool = tool,
             Hit::ChooseFolder => return Request::ChooseFolder,
             Hit::OpenFolder => return Request::OpenFolder,
+            Hit::LibraryFolder(i) => {
+                let idx = self.gallery.page * PAGE + i;
+                if let Some(group) = self.gallery.folders.get(idx) {
+                    self.gallery.open_folder = Some(group.key.clone());
+                    self.gallery.page = 0;
+                    self.refresh_library(&s.save_folder);
+                }
+                return Request::None;
+            }
+            Hit::LibraryBack => {
+                self.gallery.open_folder = None;
+                self.gallery.page = 0;
+                self.refresh_library(&s.save_folder);
+                return Request::None;
+            }
             Hit::Image(i) => {
                 return self.gallery.thumbs.get(i).map_or(Request::None, |t| Request::OpenImage(t.saved.path.clone()));
             }
             Hit::Page(delta) => {
-                let last = self.gallery.files.len().saturating_sub(1) / PAGE;
+                let count = if self.gallery.open_folder.is_some() {
+                    self.gallery.files.len()
+                } else {
+                    self.gallery.folders.len()
+                };
+                let last = count.saturating_sub(1) / PAGE;
                 self.gallery.page = (self.gallery.page as i32 + delta).clamp(0, last as i32) as usize;
                 return Request::None;
             }
             Hit::ClearFolder => {
                 s.save_folder.clear();
                 s.save_on_copy = false;
+                self.gallery.open_folder = None;
+                self.gallery.folders.clear();
+                self.gallery.files.clear();
+                self.gallery.thumbs.clear();
+                self.gallery.page = 0;
             }
+            Hit::AskSaveLocation => s.ask_save_location = !s.ask_save_location,
             Hit::SaveOnCopy => {
                 if s.save_folder.is_empty() {
                     self.message = "Chọn thư mục lưu nhanh trước.".into();
@@ -867,6 +1001,7 @@ impl Panel {
             }
             Hit::AutoCopy => s.auto_copy = !s.auto_copy,
             Hit::RememberSelection => s.remember_selection = !s.remember_selection,
+            Hit::RecordFps(fps) => s.record_fps = if fps == 30 { 30 } else { 60 },
             Hit::CheckUpdate => {
                 if matches!(
                     self.update,
@@ -1074,7 +1209,7 @@ impl Panel {
                     }
                     let font = if *selected { &fonts.bold } else { &fonts.regular };
                     let rgb = if *selected { pal.accent_text } else { pal.text };
-                    centered(target, font, 15.5 * scale, text, rgb);
+                    centered(target, font, 16.5 * scale, text, rgb);
                     if *selected {
                         let bar = Area {
                             left: a.left + 16.0 * scale,
@@ -1093,10 +1228,16 @@ impl Panel {
                     } else {
                         pal.control
                     };
-                    let bd = if hovered || pressed { accent_text_c } else { ctrl_border };
+                    let bd = if pressed {
+                        accent_text_c
+                    } else if hovered {
+                        color_rgb(pal.hover_border, 255)
+                    } else {
+                        ctrl_border
+                    };
                     boxed(target, bg, 16.0, 1.0, bd);
                     let label = if *is_dark { "Tối" } else { "Sáng" };
-                    let lsize = 14.0 * scale;
+                    let lsize = 15.0 * scale;
                     let lw = paint::text_width(&fonts.bold, lsize, label);
                     let icon_d = 16.0 * scale;
                     let gap = 6.0 * scale;
@@ -1148,7 +1289,7 @@ impl Panel {
                         (true, true, _) => (paint::mix(pal.selected_bg, pal.accent_fill, 0.14), pal.accent_text, accent_text_c, 1.4),
                         (true, false, _) => (pal.selected_bg, pal.accent_text, accent_text_c, 1.3),
                         (false, true, _) => (pal.control_pressed, pal.text, accent_text_c, 1.2),
-                        (false, false, true) => (pal.hover, pal.text, accent_text_c, 1.0),
+                        (false, false, true) => (pal.hover, pal.text, color_rgb(pal.hover_border, 255), 1.0),
                         _ => (pal.surface, pal.text, ctrl_border, 1.0),
                     };
                     boxed(target, bg, 6.0, sw, bd);
@@ -1163,7 +1304,13 @@ impl Panel {
                     } else {
                         pal.control
                     };
-                    let bd = if hovered || pressed { accent_text_c } else { ctrl_border };
+                    let bd = if pressed {
+                        accent_text_c
+                    } else if hovered {
+                        color_rgb(pal.hover_border, 255)
+                    } else {
+                        ctrl_border
+                    };
                     boxed(target, bg, 6.0, 1.0, bd);
                     centered(target, &fonts.regular, size, text, pal.text);
                 }
@@ -1270,47 +1417,178 @@ impl Panel {
                     let (bg, rgb, bd, sw) = if *selected {
                         (pal.selected_bg, pal.accent_text, accent_text_c, 1.6)
                     } else if hovered || pressed {
-                        (pal.hover, pal.text, accent_text_c, 1.0)
+                        (pal.hover_control, pal.text, color_rgb(pal.hover_border, 255), 1.0)
                     } else {
-                        (pal.surface, pal.text, ctrl_border, 1.0)
+                        (pal.control, pal.text, border_c, 1.0)
                     };
                     boxed(target, bg, 6.0, sw, bd);
-                    let (pw, ph) = (a.width() - 12.0 * scale, 24.0 * scale);
-                    if let Some(mut icon) = Pixmap::new(pw as u32, ph as u32) {
+                    let (pw, ph) = (a.width() - 12.0 * scale, 23.0 * scale);
+                    if pw >= 1.0 && ph >= 1.0
+                        && let Some(mut icon) = Pixmap::new(pw as u32, ph as u32)
+                    {
                         icon.fill(color_rgb(bg, 255));
-                        draw_sample(&mut icon, fonts, *tool, style_look(*style, rgb), scale, true);
+                        draw_sample(&mut icon, fonts, *tool, style_look(*style, rgb), scale, bg, true);
                         blit_at(target, &icon, a.left + 6.0 * scale, a.top + 3.0 * scale);
                     }
                     let font = if *selected { &fonts.bold } else { &fonts.regular };
-                    let mut fsz = 11.5 * scale;
+                    let mut fsz = 12.5 * scale;
                     let text = tool.styles()[*style];
-                    let room = a.width() - 4.0 * scale;
+                    let room = a.width() - 6.0 * scale;
                     let wide = paint::text_width(font, fsz, text);
                     if wide > room {
                         fsz *= room / wide;
                     }
                     let x = a.left + (a.width() - paint::text_width(font, fsz, text)) / 2.0;
-                    paint::text(target, font, fsz, x, a.top + 27.0 * scale, text, rgb);
+                    paint::text(target, font, fsz, x, a.top + 26.5 * scale, text, rgb);
                 }
                 Kind::Preview(preview) => {
-                    if let Some(image) = render_preview(*preview, fonts, &pal, a.width() as u32, a.height() as u32, scale) {
+                    if let Some(mut image) = render_preview(*preview, fonts, &pal, a.width() as u32, a.height() as u32, scale) {
+                        round_corners(&mut image, 6.0 * scale);
                         blit_at(target, &image, a.left, a.top);
                     }
-                    stroke(target, rounded(a, 0.0), scale, border_c);
+                    stroke(target, rounded(a, 6.0 * scale), scale, border_c);
+                }
+                Kind::FolderCard(idx) => {
+                    let Some(group) = self.gallery.folders.get(*idx) else {
+                        boxed(target, pal.control, 8.0, 1.0, border_c);
+                        continue;
+                    };
+                    let bg = if pressed {
+                        pal.control_pressed
+                    } else if hovered {
+                        pal.hover_control
+                    } else {
+                        pal.control
+                    };
+                    let (bd, sw) = if hovered || pressed { (accent_text_c, 1.6) } else { (border_c, 1.0) };
+                    boxed(target, bg, 8.0, sw, bd);
+
+                    // Biểu tượng thư mục vector theo màu nhấn.
+                    let folder_back = paint::mix(pal.accent_fill, pal.surface, if dark { 0.28 } else { 0.22 });
+                    let folder_front = paint::mix(pal.accent_fill, (255, 255, 255), if dark { 0.04 } else { 0.0 });
+                    let tab = Area {
+                        left: a.left + 16.0 * scale,
+                        top: a.top + 18.0 * scale,
+                        right: a.left + 40.0 * scale,
+                        bottom: a.top + 30.0 * scale,
+                    };
+                    let back = Area {
+                        left: a.left + 16.0 * scale,
+                        top: a.top + 24.0 * scale,
+                        right: a.left + 68.0 * scale,
+                        bottom: a.top + 62.0 * scale,
+                    };
+                    let sheet = Area {
+                        left: a.left + 21.0 * scale,
+                        top: a.top + 28.0 * scale,
+                        right: a.left + 63.0 * scale,
+                        bottom: a.top + 42.0 * scale,
+                    };
+                    let front = Area {
+                        left: a.left + 16.0 * scale,
+                        top: a.top + 32.0 * scale,
+                        right: a.left + 68.0 * scale,
+                        bottom: a.top + 62.0 * scale,
+                    };
+                    fill(target, rounded(tab, 3.0 * scale), color_rgb(folder_back, 255));
+                    fill(target, rounded(back, 5.0 * scale), color_rgb(folder_back, 255));
+                    fill(target, rounded(sheet, 2.0 * scale), color_rgb(pal.surface, 220));
+                    fill(target, rounded(front, 5.0 * scale), color_rgb(folder_front, 240));
+
+                    // Nhãn dung lượng góc trên phải.
+                    let size_label = library::format_size(group.total_bytes);
+                    let ssz = 12.5 * scale;
+                    let sw_txt = paint::text_width(&fonts.bold, ssz, &size_label);
+                    let badge = Area {
+                        left: a.right - sw_txt - 26.0 * scale,
+                        top: a.top + 16.0 * scale,
+                        right: a.right - 14.0 * scale,
+                        bottom: a.top + 38.0 * scale,
+                    };
+                    fill(target, rounded(badge, 6.0 * scale), color_rgb(pal.surface, 255));
+                    stroke(target, rounded(badge, 6.0 * scale), scale, border_c);
+                    paint::text(
+                        target,
+                        &fonts.bold,
+                        ssz,
+                        badge.left + (badge.width() - sw_txt) / 2.0,
+                        badge.top + (badge.height() - paint::line_height(&fonts.bold, ssz)) / 2.0,
+                        &size_label,
+                        pal.text,
+                    );
+
+                    // Tên thư mục (Tháng MM/YYYY).
+                    let title_sz = 16.0 * scale;
+                    let mut label = group.label.clone();
+                    let max_w = a.width() - 32.0 * scale;
+                    if paint::text_width(&fonts.bold, title_sz, &label) > max_w {
+                        while !label.is_empty() && paint::text_width(&fonts.bold, title_sz, &format!("{label}…")) > max_w {
+                            label.pop();
+                        }
+                        label.push('…');
+                    }
+                    paint::text(target, &fonts.bold, title_sz, a.left + 16.0 * scale, a.top + 82.0 * scale, &label, pal.text);
+
+                    // Tóm tắt số ảnh / video.
+                    let count_text = match (group.image_count, group.video_count) {
+                        (i, 0) => format!("{i} ảnh"),
+                        (0, v) => format!("{v} video"),
+                        (i, v) => format!("{i} ảnh · {v} video"),
+                    };
+                    paint::text(target, &fonts.regular, 13.5 * scale, a.left + 16.0 * scale, a.top + 109.0 * scale, &count_text, pal.muted);
                 }
                 Kind::Thumbnail(i) => {
-                    boxed(target, pal.control, 6.0, 1.0, border_c);
-                    let Some(thumb) = self.gallery.thumbs.get(*i) else { continue };
-                    if let Some(image) = &thumb.image {
-                        let pad = 4.0 * scale;
-                        let (room_w, room_h) = (a.width() - 2.0 * pad, a.height() - 2.0 * pad);
-                        let ratio = (room_w / image.width() as f32).min(room_h / image.height() as f32).min(scale);
-                        let x = a.left + (a.width() - image.width() as f32 * ratio) / 2.0;
-                        let y = a.top + (a.height() - image.height() as f32 * ratio) / 2.0;
-                        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
-                        target.draw_pixmap(0, 0, image.as_ref(), &paint, Transform::from_row(ratio, 0.0, 0.0, ratio, x, y), None);
+                    let Some(thumb) = self.gallery.thumbs.get(*i) else {
+                        boxed(target, pal.control, 6.0, 1.0, border_c);
+                        continue;
+                    };
+                    if thumb.saved.kind == MediaKind::Video {
+                        let card_bg = if dark {
+                            paint::mix((22, 24, 34), s.accent, 0.08)
+                        } else {
+                            paint::mix((34, 38, 52), s.accent, 0.08)
+                        };
+                        boxed(target, card_bg, 6.0, 1.0, border_c);
+                        let cx = (a.left + a.right) / 2.0;
+                        let cy = (a.top + a.bottom) / 2.0 - 4.0 * scale;
+                        fill(target, paint::circle(Point { x: cx, y: cy }, 20.0 * scale), color_rgb(pal.accent_fill, 235));
+                        let tri = [
+                            Point { x: cx - 5.0 * scale, y: cy - 8.5 * scale },
+                            Point { x: cx + 9.0 * scale, y: cy },
+                            Point { x: cx - 5.0 * scale, y: cy + 8.5 * scale },
+                        ];
+                        fill(target, polyline(&tri, true), color_rgb(pal.accent_fg, 255));
+                        let badge = Area {
+                            left: a.right - 48.0 * scale,
+                            top: a.bottom - 26.0 * scale,
+                            right: a.right - 6.0 * scale,
+                            bottom: a.bottom - 6.0 * scale,
+                        };
+                        fill(target, rounded(badge, 4.0 * scale), color_rgb((15, 16, 22), 230));
+                        let bsz = 11.5 * scale;
+                        let bw = paint::text_width(&fonts.bold, bsz, "MP4");
+                        paint::text(
+                            target,
+                            &fonts.bold,
+                            bsz,
+                            badge.left + (badge.width() - bw) / 2.0,
+                            badge.top + (badge.height() - paint::line_height(&fonts.bold, bsz)) / 2.0,
+                            "MP4",
+                            (255, 255, 255),
+                        );
                     } else {
-                        centered(target, &fonts.regular, NOTE * scale, "Không đọc được ảnh", pal.muted);
+                        boxed(target, pal.control, 6.0, 1.0, border_c);
+                        if let Some(image) = &thumb.image {
+                            let pad = 4.0 * scale;
+                            let (room_w, room_h) = (a.width() - 2.0 * pad, a.height() - 2.0 * pad);
+                            let ratio = (room_w / image.width() as f32).min(room_h / image.height() as f32).min(scale);
+                            let x = a.left + (a.width() - image.width() as f32 * ratio) / 2.0;
+                            let y = a.top + (a.height() - image.height() as f32 * ratio) / 2.0;
+                            let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+                            target.draw_pixmap(0, 0, image.as_ref(), &paint, Transform::from_row(ratio, 0.0, 0.0, ratio, x, y), None);
+                        } else {
+                            centered(target, &fonts.regular, NOTE * scale, "Không đọc được ảnh", pal.muted);
+                        }
                     }
                     if hovered || pressed {
                         stroke(target, rounded(a, 6.0 * scale), 2.0 * scale, accent_text_c);
@@ -1326,7 +1604,7 @@ impl Panel {
                 Kind::HexLabel(c) => {
                     boxed(target, pal.control, 6.0, 1.0, border_c);
                     let hex = format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
-                    centered(target, &fonts.regular, 14.0 * scale, &hex, pal.muted);
+                    centered(target, &fonts.regular, 15.0 * scale, &hex, pal.muted);
                 }
             }
         }
@@ -1346,23 +1624,129 @@ fn style_look(style: usize, color: Rgb) -> Look {
     Look { color, level: 0, line: 2.5, text_size: 16.0, style }
 }
 
+fn round_corners(pixmap: &mut Pixmap, radius: f32) {
+    let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
+    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+    if r <= 0.5 {
+        return;
+    }
+    let wi = pixmap.width() as usize;
+    let hi = pixmap.height() as usize;
+    let data = pixmap.data_mut();
+    let max_y = (r.ceil() as usize).min(hi / 2);
+    let max_x = (r.ceil() as usize).min(wi / 2);
+    for y in 0..max_y {
+        for x in 0..max_x {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dist = (r - fx).hypot(r - fy);
+            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                continue;
+            }
+            for (px, py) in [
+                (x, y),
+                (wi - 1 - x, y),
+                (x, hi - 1 - y),
+                (wi - 1 - x, hi - 1 - y),
+            ] {
+                let i = (py * wi + px) * 4;
+                data[i] = (data[i] as f32 * cov).round() as u8;
+                data[i + 1] = (data[i + 1] as f32 * cov).round() as u8;
+                data[i + 2] = (data[i + 2] as f32 * cov).round() as u8;
+                data[i + 3] = (data[i + 3] as f32 * cov).round() as u8;
+            }
+        }
+    }
+}
+
 fn blit_at(target: &mut Pixmap, image: &Pixmap, x: f32, y: f32) {
     target.draw_pixmap(x.round() as i32, y.round() as i32, image.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 }
 
 /// Vẽ một hình mẫu của `tool` lấp đầy `canvas`, bằng đúng bộ vẽ dùng khi chụp.
-fn draw_sample(canvas: &mut Pixmap, fonts: &Fonts, tool: Tool, look: Look, scale: f32, icon: bool) {
+fn draw_sample(canvas: &mut Pixmap, fonts: &Fonts, tool: Tool, mut look: Look, scale: f32, paper_bg: Rgb, icon: bool) {
     let (w, h) = (canvas.width() as f32, canvas.height() as f32);
     let p = |x: f32, y: f32| Point { x, y };
     let pad = if icon { 4.0 * scale } else { 10.0 * scale };
     let (left, right, mid) = (pad, w - pad, h / 2.0);
+    let dark_paper = contrast(paper_bg) == (255, 255, 255);
+    let backdrop_ink = if dark_paper { (208, 212, 226) } else { (72, 76, 92) };
+
+    // Icon gọn, rõ cho các kiểu đặc biệt (tránh chữ bị chồng hoặc cắt mép).
+    if icon && tool == Tool::Pixelate {
+        if look.style == 1 {
+            let pill = Area { left: w * 0.16, top: h * 0.22, right: w * 0.84, bottom: h * 0.78 };
+            fill(canvas, rounded(pill, 4.0 * scale), color_rgb(look.color, 255));
+            if paint::contrast_ratio(look.color, paper_bg) < 1.3 {
+                stroke(canvas, rounded(pill, 4.0 * scale), scale, color_rgb(backdrop_ink, 160));
+            }
+        } else {
+            let (cols, rows) = (4usize, 2usize);
+            let cell = (h * 0.34).min((w - 2.0 * pad) / cols as f32);
+            let ox = (w - cols as f32 * cell) / 2.0;
+            let oy = (h - rows as f32 * cell) / 2.0;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let shade = if (r + c) % 2 == 0 {
+                        paint::mix(paper_bg, backdrop_ink, 0.72)
+                    } else {
+                        paint::mix(paper_bg, backdrop_ink, 0.32)
+                    };
+                    let rect = Area {
+                        left: ox + c as f32 * cell,
+                        top: oy + r as f32 * cell,
+                        right: ox + (c + 1) as f32 * cell,
+                        bottom: oy + (r + 1) as f32 * cell,
+                    };
+                    fill_area(canvas, rect, color_rgb(shade, 255));
+                }
+            }
+        }
+        return;
+    }
+
+    if icon && tool == Tool::Arrow && look.style == 4 {
+        let fsz = 11.5 * scale;
+        let ty = (h - paint::line_height(&fonts.bold, fsz)) / 2.0;
+        paint::text(canvas, &fonts.bold, fsz, left, ty, "A", look.color);
+        let arrow = Annotation::new(
+            Shape::Arrow(p(left + 12.0 * scale, mid), p(right, mid)),
+            Look { style: 0, ..look },
+            scale,
+        );
+        render::annotation(canvas, fonts, &arrow, false);
+        return;
+    }
+
+    if icon && tool == Tool::Rectangle && look.style == 3 {
+        let fsz = 10.0 * scale;
+        let aw = paint::text_width(&fonts.bold, fsz, "A");
+        paint::text(canvas, &fonts.bold, fsz, (w - aw) / 2.0, -0.5 * scale, "A", look.color);
+        let box_rect = Area { left: w * 0.16, top: h * 0.50, right: w * 0.84, bottom: h * 0.92 };
+        stroke(canvas, rounded(box_rect, 2.0 * scale), 1.8 * scale, color_rgb(look.color, 255));
+        return;
+    }
+
     // Chữ nền để thấy được độ trong của bút đánh dấu và tác dụng làm mờ.
     if matches!(tool, Tool::Marker | Tool::Pixelate) {
-        let size = 14.0 * scale;
-        let ink = if look.color == (255, 255, 255) { (150, 150, 160) } else { (90, 94, 110) };
+        let size = if icon { 11.5 * scale } else { 14.0 * scale };
+        let sample = if icon {
+            "Abc"
+        } else if w < 190.0 * scale {
+            "0900 123"
+        } else {
+            "Khách 0900 123"
+        };
+        let tx = if icon {
+            (w - paint::text_width(&fonts.bold, size, sample)) / 2.0
+        } else {
+            left
+        };
         let y = mid - paint::line_height(&fonts.bold, size) / 2.0;
-        paint::text(canvas, &fonts.bold, size, left, y, if icon { "Abc12" } else { "Khách 0900 123" }, ink);
+        paint::text(canvas, &fonts.bold, size, tx, y, sample, backdrop_ink);
     }
+
     let shape = match tool {
         Tool::Move => return,
         Tool::Pen => {
@@ -1378,11 +1762,23 @@ fn draw_sample(canvas: &mut Pixmap, fonts: &Fonts, tool: Tool, look: Look, scale
             let label = if icon { "" } else { "120" };
             Shape::Dimension(p(left, mid), p(right, mid), label.into())
         }
+        Tool::Arrow if look.style == 4 => {
+            look.text_size = look.text_size.min(12.0);
+            let tail_x = if w < 190.0 * scale { w * 0.56 } else { w * 0.44 };
+            Shape::ArrowText(p(tail_x, mid), p(right, mid), "Ghi chú".into())
+        }
         Tool::Arrow => Shape::Arrow(p(left, mid), p(right, mid)),
+        Tool::Rectangle if look.style == 3 => {
+            look.text_size = look.text_size.min(11.5);
+            Shape::RectText(p(left, h * 0.46), p(right, h * 0.92), "Ghi chú".into())
+        }
         Tool::Rectangle => Shape::Rectangle(p(left, h * 0.16), p(right, h * 0.84)),
         Tool::Ellipse => Shape::Ellipse(p(left, h * 0.14), p(right, h * 0.86)),
-        Tool::Pixelate => Shape::Pixelate(p(w * 0.3, h * 0.1), p(right, h * 0.9)),
+        Tool::Pixelate => Shape::Pixelate(p(w * 0.28, h * 0.14), p(right, h * 0.86)),
         Tool::Text => {
+            if !icon {
+                look.text_size = look.text_size.min(22.0);
+            }
             let label = if icon { "Aa" } else { "Chữ Aa" };
             let font = fonts.text.as_ref().unwrap_or(&fonts.bold);
             let x = (w - paint::text_width(font, look.text_size * scale, label)) / 2.0;
@@ -1391,41 +1787,56 @@ fn draw_sample(canvas: &mut Pixmap, fonts: &Fonts, tool: Tool, look: Look, scale
         Tool::Number => Shape::Number(p(w / 2.0, mid), 1),
     };
     // Số thứ tự cỡ lớn cao hơn nút, thu lại cho vừa.
-    let shrink = if icon && tool == Tool::Number { 0.9 } else { 1.0 };
+    let shrink = if icon && tool == Tool::Number { 0.88 } else { 1.0 };
     render::annotation(canvas, fonts, &Annotation::new(shape, look, scale * shrink), false);
 }
 
 fn render_preview(preview: Preview, fonts: &Fonts, pal: &UiPalette, width: u32, height: u32, scale: f32) -> Option<Pixmap> {
     let mut canvas = Pixmap::new(width, height)?;
     let (w, h) = (width as f32, height as f32);
-    // Nền "giấy" giả lập nội dung màn hình; đổi sang nền tối khi mực quá nhạt.
-    let paper = |ink: Rgb| if paint::contrast_ratio(ink, (255, 255, 255)) < 1.15 { (52, 54, 66) } else { (255, 255, 255) };
+    // Nền xem trước đồng bộ Light/Dark theo giao diện, chỉ đảo sang nền tương phản khi màu mực quá chìm.
+    let alt_paper = if contrast(pal.preview_bg) == (255, 255, 255) {
+        (244, 245, 250)
+    } else {
+        (36, 38, 48)
+    };
+    let paper = |ink: Rgb| {
+        if paint::contrast_ratio(ink, pal.preview_bg) < 2.2 {
+            alt_paper
+        } else {
+            pal.preview_bg
+        }
+    };
     match preview {
         Preview::Tool { tool, look } => {
-            let ink = if tool == Tool::Pixelate && look.style == 0 { (0, 0, 0) } else { look.color };
-            canvas.fill(color_rgb(paper(ink), 255));
-            draw_sample(&mut canvas, fonts, tool, look, scale, false);
+            let bg = if tool == Tool::Pixelate && look.style == 0 {
+                pal.preview_bg
+            } else {
+                paper(look.color)
+            };
+            canvas.fill(color_rgb(bg, 255));
+            draw_sample(&mut canvas, fonts, tool, look, scale, bg, false);
         }
         Preview::LineWidth(px) => {
-            canvas.fill(color_rgb(pal.surface, 255));
+            canvas.fill(color_rgb(pal.preview_bg, 255));
             let ends = [Point { x: 20.0 * scale, y: h / 2.0 }, Point { x: w - 20.0 * scale, y: h / 2.0 }];
             stroke(&mut canvas, polyline(&ends, false), px as f32 * scale, color_rgb(pal.text, 255));
         }
         Preview::TextSize(px) => {
-            canvas.fill(color_rgb(pal.surface, 255));
+            canvas.fill(color_rgb(pal.preview_bg, 255));
             let font = fonts.text.as_ref().unwrap_or(&fonts.bold);
             // Ô xem trước cao 36px: cỡ lớn hơn 26 được thu nhỏ và ghi rõ.
             let size = px.min(26) as f32 * scale;
             let y = (h - paint::line_height(font, size)) / 2.0;
             paint::text(&mut canvas, font, size, 8.0 * scale, y, "Aa 12", pal.text);
             if px > 26 {
-                let small = 11.0 * scale;
+                let small = 12.0 * scale;
                 let x = w - paint::text_width(&fonts.regular, small, "thu nhỏ") - 4.0 * scale;
-                paint::text(&mut canvas, &fonts.regular, small, x, h - 15.0 * scale, "thu nhỏ", pal.muted);
+                paint::text(&mut canvas, &fonts.regular, small, x, h - 16.0 * scale, "thu nhỏ", pal.muted);
             }
         }
         Preview::Dim(percent) => {
-            canvas.fill(color_rgb((255, 255, 255), 255));
+            canvas.fill(color_rgb((246, 248, 252), 255));
             for row in 0..8 {
                 let y = (8.0 + row as f32 * 12.0) * scale;
                 let line = Area { left: 10.0 * scale, top: y, right: w - (14.0 + (row % 3) as f32 * 26.0) * scale, bottom: y + 5.0 * scale };
@@ -1590,13 +2001,27 @@ mod tests {
         let root = std::env::temp_dir().join(format!("chupnhanh-panel-{}", std::process::id()));
         std::fs::create_dir_all(root.join("2027-01")).unwrap();
         for i in 0..PAGE + 2 {
-            Pixmap::new(8, 8).unwrap().save_png(root.join(format!("2027-01/a{i}.png"))).unwrap();
+            Pixmap::new(8, 8).unwrap().save_png(root.join(format!("2027-01/img_20270101_1200{i:02}.png"))).unwrap();
         }
         let mut s = Settings { save_folder: root.to_string_lossy().into_owned(), ..Settings::default() };
         let mut p = Panel::new(false);
         p.tab = Tab::Library;
         p.refresh_library(&s.save_folder);
+        // Mặc định hiện danh sách thư mục tháng/năm trước.
+        assert_eq!(p.gallery.folders.len(), 1);
+        assert!(p.gallery.open_folder.is_none());
+        assert!(p.gallery.folders[0].total_bytes > 0);
+        assert!(p.gallery.thumbs.is_empty());
+        for w in p.layout(&s).iter().filter(|w| w.hit.is_some()) {
+            assert!(w.area.right <= WIDTH && w.area.bottom <= FOOTER || w.area.top >= FOOTER);
+            assert_eq!(p.hit_at(&s, center(w.area)), w.hit);
+        }
+        // Bấm vào thư mục 2027-01 để xem tệp bên trong.
+        assert_eq!(p.click(Some(Hit::LibraryFolder(0)), &mut s), Request::None);
+        assert_eq!(p.gallery.open_folder.as_deref(), Some("2027-01"));
+        assert_eq!(p.active_library_folder(&s), root.join("2027-01"));
         assert_eq!(p.gallery.thumbs.len(), PAGE);
+        assert!(p.gallery.thumbs[0].saved.size > 0);
         for w in p.layout(&s).iter().filter(|w| w.hit.is_some()) {
             assert!(w.area.right <= WIDTH && w.area.bottom <= FOOTER || w.area.top >= FOOTER);
             assert_eq!(p.hit_at(&s, center(w.area)), w.hit);
@@ -1606,6 +2031,10 @@ mod tests {
         p.refresh_library(&s.save_folder);
         assert_eq!(p.gallery.thumbs.len(), 2);
         assert_eq!(p.click(Some(Hit::Image(7)), &mut s), Request::None);
+        // Quay lại danh sách thư mục.
+        assert_eq!(p.click(Some(Hit::LibraryBack), &mut s), Request::None);
+        assert!(p.gallery.open_folder.is_none());
+        assert_eq!(p.active_library_folder(&s), root);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1736,5 +2165,64 @@ mod tests {
         assert_eq!(p.click(Some(Hit::Reset), &mut s), Request::Changed);
         assert_eq!(s.accent, DEFAULT_MAGENTA);
         assert_eq!(s.theme, Theme::System);
+    }
+
+    #[test]
+    fn toggle_ask_save_location_and_record_fps() {
+        let mut s = Settings::default();
+        let mut p = Panel::new(false);
+        assert!(!s.ask_save_location);
+        assert_eq!(p.click(Some(Hit::AskSaveLocation), &mut s), Request::Changed);
+        assert!(s.ask_save_location);
+        assert_eq!(p.click(Some(Hit::AskSaveLocation), &mut s), Request::Changed);
+        assert!(!s.ask_save_location);
+
+        assert_eq!(s.record_fps, 60);
+        assert_eq!(p.click(Some(Hit::RecordFps(30)), &mut s), Request::Changed);
+        assert_eq!(s.record_fps, 30);
+        assert_eq!(p.click(Some(Hit::RecordFps(30)), &mut s), Request::Changed);
+        assert_eq!(p.click(Some(Hit::RecordFps(60)), &mut s), Request::Changed);
+        assert_eq!(s.record_fps, 60);
+    }
+
+    #[test]
+    fn library_includes_mp4_without_decoding_as_png() {
+        let root = std::env::temp_dir().join(format!("chupnhanh-panel-mp4-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("2027-01")).unwrap();
+        let mp4 = root.join("2027-01/video_20270102_135453.mp4");
+        std::fs::write(&mp4, b"not-a-png").unwrap();
+        let png = root.join("2027-01/img_20270101_152255.png");
+        Pixmap::new(8, 8).unwrap().save_png(&png).unwrap();
+
+        let mut s = Settings { save_folder: root.to_string_lossy().into_owned(), ..Settings::default() };
+        let mut p = Panel::new(false);
+        p.tab = Tab::Library;
+        p.refresh_library(&s.save_folder);
+        assert_eq!(p.gallery.folders.len(), 1);
+        assert_eq!(p.gallery.folders[0].image_count, 1);
+        assert_eq!(p.gallery.folders[0].video_count, 1);
+        assert!(p.gallery.folders[0].total_bytes >= 9);
+
+        let regular = ab_glyph::FontVec::try_from_vec(
+            std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap(),
+        )
+        .unwrap();
+        let bold = ab_glyph::FontVec::try_from_vec(
+            std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf").unwrap(),
+        )
+        .unwrap();
+        let fonts = Fonts { regular, bold, text: None };
+        let mut canvas = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+        p.render(&mut canvas, &s, &fonts, 1.0);
+
+        p.click(Some(Hit::LibraryFolder(0)), &mut s);
+        assert_eq!(p.gallery.thumbs.len(), 2);
+        let vid = p.gallery.thumbs.iter().find(|t| t.saved.kind == MediaKind::Video).expect("missing mp4");
+        assert!(vid.image.is_none());
+        assert_eq!(vid.saved.size, 9);
+        let img = p.gallery.thumbs.iter().find(|t| t.saved.kind == MediaKind::Image).expect("missing png");
+        assert!(img.image.is_some());
+        p.render(&mut canvas, &s, &fonts, 1.0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

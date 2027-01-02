@@ -1,5 +1,6 @@
 //! Trạng thái vùng chọn, chọn cửa sổ 1-click, công cụ, chú thích xoay/sửa được, và xử lý chuột/phím.
 
+use crate::paint::{self, Fonts};
 use crate::settings::{Command, Rgb, Settings, TOOL_COUNT};
 pub use crate::settings::Tool;
 
@@ -35,6 +36,17 @@ impl Area {
     pub fn expanded(&self, pad: f32) -> Self {
         Area { left: self.left - pad, top: self.top - pad, right: self.right + pad, bottom: self.bottom + pad }
     }
+    pub fn union(&self, other: Area) -> Area {
+        Area {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+    pub fn intersects(&self, other: Area) -> bool {
+        self.left < other.right && self.right > other.left && self.top < other.bottom && self.bottom > other.top
+    }
     pub fn clamped_to(&self, bounds: Area) -> Self {
         Area {
             left: self.left.clamp(bounds.left, bounds.right),
@@ -50,6 +62,9 @@ pub enum Button {
     Tool(Tool),
     Undo,
     Redo,
+    Pin,
+    ScrollCapture,
+    RecordVideo,
     Copy,
     Save,
     Close,
@@ -58,7 +73,7 @@ pub enum Button {
     Style,
 }
 
-pub const FIRST_ROW: [Button; 15] = [
+pub const FIRST_ROW: [Button; 18] = [
     Button::Tool(Tool::Move),
     Button::Tool(Tool::Pen),
     Button::Tool(Tool::Line),
@@ -71,8 +86,11 @@ pub const FIRST_ROW: [Button; 15] = [
     Button::Tool(Tool::Pixelate),
     Button::Undo,
     Button::Redo,
-    Button::Copy,
+    Button::Pin,
+    Button::ScrollCapture,
+    Button::RecordVideo,
     Button::Save,
+    Button::Copy,
     Button::Close,
 ];
 
@@ -84,7 +102,11 @@ pub enum Shape {
     Arrow(Point, Point),
     /// Mũi tên ghi kích thước `<-- 1200 mm -->`.
     Dimension(Point, Point, String),
+    /// Mũi tên kèm chữ ghi chú ở đuôi mũi tên.
+    ArrowText(Point, Point, String),
     Rectangle(Point, Point),
+    /// Khung chữ nhật kèm chữ ghi chú bên ngoài mép trên/dưới.
+    RectText(Point, Point, String),
     Ellipse(Point, Point),
     Pixelate(Point, Point),
     Text(Point, String),
@@ -130,12 +152,39 @@ impl Annotation {
             Shape::Pen(_) => Tool::Pen,
             Shape::Marker(_) => Tool::Marker,
             Shape::Line(..) => Tool::Line,
-            Shape::Arrow(..) | Shape::Dimension(..) => Tool::Arrow,
-            Shape::Rectangle(..) => Tool::Rectangle,
+            Shape::Arrow(..) | Shape::Dimension(..) | Shape::ArrowText(..) => Tool::Arrow,
+            Shape::Rectangle(..) | Shape::RectText(..) => Tool::Rectangle,
             Shape::Ellipse(..) => Tool::Ellipse,
             Shape::Pixelate(..) => Tool::Pixelate,
             Shape::Text(..) => Tool::Text,
             Shape::Number(..) => Tool::Number,
+        }
+    }
+
+    pub fn is_text_editable(&self) -> bool {
+        matches!(
+            self.shape,
+            Shape::Text(..) | Shape::Dimension(..) | Shape::ArrowText(..) | Shape::RectText(..)
+        )
+    }
+
+    pub fn text_content(&self) -> Option<&str> {
+        match &self.shape {
+            Shape::Text(_, s)
+            | Shape::Dimension(_, _, s)
+            | Shape::ArrowText(_, _, s)
+            | Shape::RectText(_, _, s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn text_content_mut(&mut self) -> Option<&mut String> {
+        match &mut self.shape {
+            Shape::Text(_, s)
+            | Shape::Dimension(_, _, s)
+            | Shape::ArrowText(_, _, s)
+            | Shape::RectText(_, _, s) => Some(s),
+            _ => None,
         }
     }
 
@@ -149,7 +198,7 @@ impl Annotation {
         Point { x: center.x + dx * cos - dy * sin, y: center.y + dx * sin + dy * cos }
     }
 
-    /// Khung bao ước lượng trong hệ toạ độ chưa xoay.
+    /// Khung bao ước lượng của riêng phần hình (hoặc chữ) trong hệ toạ độ chưa xoay.
     pub fn approx_bounds(&self) -> Area {
         match &self.shape {
             Shape::Pen(pts) | Shape::Marker(pts) => {
@@ -173,7 +222,9 @@ impl Annotation {
             Shape::Line(a, b)
             | Shape::Arrow(a, b)
             | Shape::Dimension(a, b, _)
+            | Shape::ArrowText(a, b, _)
             | Shape::Rectangle(a, b)
+            | Shape::RectText(a, b, _)
             | Shape::Ellipse(a, b)
             | Shape::Pixelate(a, b) => Area::from_points(*a, *b),
             Shape::Text(origin, content) => {
@@ -208,7 +259,9 @@ impl Annotation {
             Shape::Line(a, b)
             | Shape::Arrow(a, b)
             | Shape::Dimension(a, b, _)
+            | Shape::ArrowText(a, b, _)
             | Shape::Rectangle(a, b)
+            | Shape::RectText(a, b, _)
             | Shape::Ellipse(a, b)
             | Shape::Pixelate(a, b) => {
                 shift(a);
@@ -220,10 +273,16 @@ impl Annotation {
 
     pub fn handles(&self) -> Vec<(AnnHandle, Point)> {
         match &self.shape {
-            Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Dimension(a, b, _) => {
+            Shape::Line(a, b)
+            | Shape::Arrow(a, b)
+            | Shape::Dimension(a, b, _)
+            | Shape::ArrowText(a, b, _) => {
                 vec![(AnnHandle::Start, *a), (AnnHandle::End, *b)]
             }
-            Shape::Rectangle(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
+            Shape::Rectangle(a, b)
+            | Shape::RectText(a, b, _)
+            | Shape::Ellipse(a, b)
+            | Shape::Pixelate(a, b) => {
                 let bounds = Area::from_points(*a, *b);
                 let c = self.center();
                 let mut out = vec![
@@ -267,6 +326,37 @@ impl Annotation {
                 let reach = (self.look.line * 0.8 * self.scale + 6.0 * self.scale).max(pad + 2.0 * self.scale);
                 dist_to_segment(lp, *a, *b) <= reach
             }
+            Shape::ArrowText(a, b, s) => {
+                let reach = (self.look.line * 0.8 * self.scale + 6.0 * self.scale).max(pad + 2.0 * self.scale);
+                if dist_to_segment(lp, *a, *b) <= reach {
+                    return true;
+                }
+                if !s.is_empty() {
+                    let size = (self.look.text_size * 0.85).max(13.0) * self.scale;
+                    let tw = s.split('\n').map(|l| l.chars().count()).max().unwrap_or(1) as f32 * size * 0.62;
+                    let th = size * 1.25 * s.split('\n').count().max(1) as f32;
+                    if let Some(o) = callout_text_origin(&self.shape, self.scale, tw, th, Area { left: -10000.0, top: -10000.0, right: 10000.0, bottom: 10000.0 }) {
+                        let box_a = Area { left: o.x, top: o.y - th / 2.0, right: o.x + tw, bottom: o.y + th / 2.0 };
+                        return box_a.expanded(pad).contains(lp);
+                    }
+                }
+                false
+            }
+            Shape::RectText(a, b, s) => {
+                if self.approx_bounds().expanded(pad).contains(lp) {
+                    return true;
+                }
+                if !s.is_empty() {
+                    let size = (self.look.text_size * 0.85).max(13.0) * self.scale;
+                    let tw = s.split('\n').map(|l| l.chars().count()).max().unwrap_or(1) as f32 * size * 0.62;
+                    let th = size * 1.25 * s.split('\n').count().max(1) as f32;
+                    let r = Area::from_points(*a, *b);
+                    let top_box = Area { left: r.left, top: r.top - th - 10.0 * self.scale, right: r.left + tw, bottom: r.top };
+                    let bot_box = Area { left: r.left, top: r.bottom, right: r.left + tw, bottom: r.bottom + th + 10.0 * self.scale };
+                    return top_box.expanded(pad).contains(lp) || bot_box.expanded(pad).contains(lp);
+                }
+                false
+            }
             Shape::Number(center, _) => {
                 let r = [11.0, 14.0, 19.0][self.look.level.min(2)] * self.scale + 4.0 * self.scale;
                 (lp.x - center.x).hypot(lp.y - center.y) <= r
@@ -275,6 +365,37 @@ impl Annotation {
                 self.approx_bounds().expanded(pad).contains(lp)
             }
         }
+    }
+}
+
+/// Tính điểm gốc dòng đầu tiên (y là tâm dòng đầu) cho chữ gắn kèm `ArrowText` / `RectText`.
+pub fn callout_text_origin(shape: &Shape, scale: f32, text_w: f32, text_h: f32, screen: Area) -> Option<Point> {
+    let pad = 4.0 * scale;
+    let half_h = text_h / 2.0;
+    let clamp_pt = |x: f32, y: f32| Point {
+        x: x.clamp(screen.left + pad, (screen.right - text_w - pad).max(screen.left + pad)),
+        y: y.clamp(screen.top + half_h + pad, (screen.bottom - half_h - pad).max(screen.top + half_h + pad)),
+    };
+    match shape {
+        Shape::ArrowText(tail, tip, _) => {
+            let x = if tip.x >= tail.x {
+                tail.x - 10.0 * scale - text_w
+            } else {
+                tail.x + 10.0 * scale
+            };
+            Some(clamp_pt(x, tail.y))
+        }
+        Shape::RectText(a, b, _) => {
+            let r = Area::from_points(*a, *b);
+            let above_y = r.top - half_h - 8.0 * scale;
+            let y = if above_y - half_h >= screen.top + pad {
+                above_y
+            } else {
+                r.bottom + half_h + 8.0 * scale
+            };
+            Some(clamp_pt(r.left, y))
+        }
+        _ => None,
     }
 }
 
@@ -300,7 +421,8 @@ enum Drag {
     Moving { grab: Point, original: Area },
     Resizing { handle: Handle, original: Area },
     Drawing,
-    MoveAnnotation { idx: usize, grab: Point, original: Annotation, before: Vec<Annotation> },
+    SelectingText,
+    MoveAnnotation { idx: usize, grab: Point, original: Annotation, before: Vec<Annotation>, duplicated: bool },
     ResizeAnnotation { idx: usize, handle: AnnHandle, original: Annotation, before: Vec<Annotation> },
     RotateAnnotation { idx: usize, center: Point, start_angle: f32, base_angle: f32, original: Annotation, before: Vec<Annotation> },
 }
@@ -341,6 +463,10 @@ pub enum Action {
     Copy,
     Save,
     Paste,
+    Pin,
+    ScrollCapture,
+    RecordVideo,
+    MoveCursor(i32, i32),
     Close,
 }
 
@@ -383,18 +509,21 @@ pub struct Editor {
     widths: [usize; TOOL_COUNT],
     styles: [usize; TOOL_COUNT],
     pub annotations: Vec<Annotation>,
+    pub annotations_rev: u64,
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     pub selected_annotation: Option<usize>,
     /// Chú thích đang kéo dở.
     pub draft: Option<Annotation>,
-    /// Ô chữ hoặc mũi tên kích thước đang gõ.
+    /// Ô chữ hoặc hình kèm chữ đang gõ.
     pub typing: Option<Annotation>,
     pub text_cursor: usize,
     pub text_anchor: usize,
+    pub ime_composition: Option<String>,
     editing_annotation: Option<(usize, Annotation)>,
     pub hover: Option<Button>,
     pub cursor_pos: Option<Point>,
+    pub ctrl_held: bool,
     pub system_dark: bool,
     pub clipboard_synced: bool,
     drag: Drag,
@@ -426,6 +555,7 @@ impl Editor {
             styles: std::array::from_fn(|i| settings.tools[i].style),
             settings,
             annotations: Vec::new(),
+            annotations_rev: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             selected_annotation: None,
@@ -433,13 +563,42 @@ impl Editor {
             typing: None,
             text_cursor: 0,
             text_anchor: 0,
+            ime_composition: None,
             editing_annotation: None,
             hover: None,
             cursor_pos: None,
+            ctrl_held: false,
             system_dark: false,
             clipboard_synced: false,
             drag: Drag::None,
         }
+    }
+
+    fn bump_rev(&mut self) {
+        self.annotations_rev = self.annotations_rev.wrapping_add(1);
+    }
+
+    pub fn is_pristine(&self) -> bool {
+        self.annotations.is_empty() && self.typing.is_none() && self.draft.is_none()
+    }
+
+    pub fn set_ctrl(&mut self, held: bool) -> Action {
+        if self.ctrl_held == held {
+            return Action::None;
+        }
+        self.ctrl_held = held;
+        Action::Redraw
+    }
+
+    /// Kính lúp chỉ hiện khi giữ `Ctrl` trong lúc chưa chọn vùng hoặc đang kéo/đổi cỡ vùng chọn.
+    pub fn show_magnifier(&self) -> bool {
+        self.ctrl_held
+            && (self.selection.is_none()
+                || matches!(self.drag, Drag::Selecting { .. } | Drag::Resizing { .. }))
+    }
+
+    pub fn is_selecting_or_resizing(&self) -> bool {
+        matches!(self.drag, Drag::Selecting { .. } | Drag::Resizing { .. })
     }
 
     /// Đặt vùng chọn nhớ từ lần trước (kẹp trong màn hình hiện tại).
@@ -541,14 +700,23 @@ impl Editor {
         let anchor = Point { x: selection.right - 1.0, y: selection.bottom - 1.0 };
         let monitor = self.monitor_at(anchor);
         let scale = monitor.scale;
-        let cell = 32.0 * scale;
+        let cell = 30.0 * scale;
         let pad = 6.0 * scale;
         let row_gap = 4.0 * scale;
-        let div = 9.0 * scale;
-        // Hàng dưới: các ô màu + 3 độ dày + ít nhất 4 ô cho nút kiểu. Nhiều màu thì thanh rộng ra.
-        let cells = FIRST_ROW.len().max(self.settings.palette.len() + 3 + 4);
-        let extra = (cells - FIRST_ROW.len()) as f32 * cell;
-        let width = cells as f32 * cell + 2.0 * div + 2.0 * pad;
+        let div = 8.0 * scale;
+        let hide_colors = self.active_tool() == Tool::Pixelate && self.style() == 0;
+        let palette_len = if hide_colors { 0 } else { self.settings.palette.len() };
+        let has_style = self.active_tool().styles().len() > 1;
+
+        let row1_w = FIRST_ROW.len() as f32 * cell + 3.0 * div + 2.0 * pad;
+        let row2_style_min = if has_style { 4.0 * cell } else { 0.0 };
+        let row2_divs = usize::from(!hide_colors) + usize::from(has_style);
+        let row2_w = (palette_len + 3) as f32 * cell
+            + row2_style_min
+            + row2_divs as f32 * div
+            + 2.0 * pad;
+        let width = row1_w.max(row2_w);
+        let extra = width - row1_w;
         let height = 2.0 * cell + row_gap + 2.0 * pad;
         let gap = 10.0 * scale;
         let bounds = monitor.area;
@@ -571,11 +739,14 @@ impl Editor {
             bottom: y + cell - 5.0 * scale,
         };
 
-        let mut buttons = Vec::with_capacity(FIRST_ROW.len() + self.settings.palette.len() + 4);
-        let mut dividers = Vec::with_capacity(4);
+        let mut buttons = Vec::with_capacity(FIRST_ROW.len() + palette_len + 4);
+        let mut dividers = Vec::with_capacity(5);
 
+        // Hàng 1: [10 công cụ] | [Undo, Redo] | [Ghim, Cuộn, Quay] | [Lưu, Chép, Đóng]
         for (i, b) in FIRST_ROW.iter().enumerate() {
-            let offset = if i >= 12 {
+            let offset = if i >= 15 {
+                extra + 3.0 * div
+            } else if i >= 12 {
                 extra + 2.0 * div
             } else if i >= 10 {
                 extra + div
@@ -584,23 +755,30 @@ impl Editor {
             };
             buttons.push((*b, make_cell(left + pad + i as f32 * cell + offset, y0, cell)));
         }
-        dividers.push(make_div(left + pad + 10.0 * cell + extra + 4.0 * scale, y0));
-        dividers.push(make_div(left + pad + 12.0 * cell + extra + div + 4.0 * scale, y0));
+        dividers.push(make_div(left + pad + 10.0 * cell + extra + 3.5 * scale, y0));
+        dividers.push(make_div(left + pad + 12.0 * cell + extra + div + 3.5 * scale, y0));
+        dividers.push(make_div(left + pad + 15.0 * cell + extra + 2.0 * div + 3.5 * scale, y0));
 
-        let palette_len = self.settings.palette.len();
-        for i in 0..palette_len {
-            buttons.push((Button::Color(i), make_cell(left + pad + i as f32 * cell, y1, cell)));
+        // Hàng 2: [Bảng màu?] | [3 độ dày] | [Nút đổi kiểu?]
+        let mut cursor_x = left + pad;
+        if !hide_colors {
+            for i in 0..palette_len {
+                buttons.push((Button::Color(i), make_cell(cursor_x + i as f32 * cell, y1, cell)));
+            }
+            cursor_x += palette_len as f32 * cell;
+            dividers.push(make_div(cursor_x + 3.5 * scale, y1));
+            cursor_x += div;
         }
-        dividers.push(make_div(left + pad + palette_len as f32 * cell + 4.0 * scale, y1));
         for i in 0..3 {
-            let x = left + pad + (palette_len + i) as f32 * cell + div;
-            buttons.push((Button::Width(i), make_cell(x, y1, cell)));
+            buttons.push((Button::Width(i), make_cell(cursor_x + i as f32 * cell, y1, cell)));
         }
-        if self.active_tool().styles().len() > 1 {
-            dividers.push(make_div(left + pad + (palette_len + 3) as f32 * cell + div + 4.0 * scale, y1));
-            let style_left = left + pad + (palette_len + 3) as f32 * cell + 2.0 * div;
-            let style_w = (panel.right - pad - style_left).max(cell);
-            buttons.push((Button::Style, make_cell(style_left, y1, style_w)));
+        cursor_x += 3.0 * cell;
+        if has_style {
+            dividers.push(make_div(cursor_x + 3.5 * scale, y1));
+            cursor_x += div;
+            let remaining = (panel.right - pad - cursor_x).max(cell);
+            let style_w = if hide_colors { remaining.min(132.0 * scale) } else { remaining };
+            buttons.push((Button::Style, make_cell(cursor_x, y1, style_w)));
         }
         Some(ToolbarLayout { panel, buttons, dividers, scale })
     }
@@ -685,6 +863,7 @@ impl Editor {
         }
         self.undo_stack.push(before);
         self.redo_stack.clear();
+        self.bump_rev();
     }
 
     fn edited(&mut self) -> Action {
@@ -698,55 +877,69 @@ impl Editor {
     }
 
     fn typing_text_mut(&mut self) -> Option<&mut String> {
-        match &mut self.typing {
-            Some(Annotation { shape: Shape::Text(_, s) | Shape::Dimension(_, _, s), .. }) => Some(s),
-            _ => None,
-        }
+        self.typing.as_mut().and_then(Annotation::text_content_mut)
     }
 
     pub fn typing_text(&self) -> Option<&str> {
-        match &self.typing {
-            Some(Annotation { shape: Shape::Text(_, s) | Shape::Dimension(_, _, s), .. }) => Some(s.as_str()),
-            _ => None,
-        }
+        self.typing.as_ref().and_then(Annotation::text_content)
+    }
+
+    fn typing_allows_newlines(&self) -> bool {
+        !matches!(self.typing, Some(Annotation { shape: Shape::Dimension(..), .. }))
     }
 
     fn begin_edit_annotation(&mut self, idx: usize) {
         let orig = self.annotations.remove(idx);
-        let len = match &orig.shape {
-            Shape::Text(_, s) | Shape::Dimension(_, _, s) => s.chars().count(),
-            _ => {
-                self.annotations.insert(idx, orig);
-                return;
-            }
+        let Some(len) = orig.text_content().map(|s| s.chars().count()) else {
+            self.annotations.insert(idx, orig);
+            return;
         };
+        self.bump_rev();
         self.selected_annotation = None;
         self.editing_annotation = Some((idx, orig.clone()));
         self.typing = Some(orig);
         self.text_cursor = len;
         self.text_anchor = len;
+        self.ime_composition = None;
     }
 
-    fn cancel_typing(&mut self) -> bool {
-        if self.typing.take().is_some() {
-            if let Some((idx, orig)) = self.editing_annotation.take() {
-                let pos = idx.min(self.annotations.len());
-                self.annotations.insert(pos, orig);
-                self.selected_annotation = Some(pos);
-            }
-            self.text_cursor = 0;
-            self.text_anchor = 0;
-            true
-        } else {
-            false
+    /// Trả về `(đã huỷ ô gõ, có thay đổi danh sách annotations)`.
+    fn cancel_typing(&mut self) -> (bool, bool) {
+        self.ime_composition = None;
+        let Some(ann) = self.typing.take() else {
+            return (false, false);
+        };
+        self.text_cursor = 0;
+        self.text_anchor = 0;
+        if let Some((idx, orig)) = self.editing_annotation.take() {
+            let pos = idx.min(self.annotations.len());
+            self.annotations.insert(pos, orig);
+            self.selected_annotation = Some(pos);
+            self.bump_rev();
+            return (true, true);
         }
+        // Với hình kèm chữ mới vẽ, bấm Esc sẽ giữ lại phần hình sạch thay vì xoá mất.
+        let keep_bare_shape = matches!(
+            ann.shape,
+            Shape::Dimension(..) | Shape::ArrowText(..) | Shape::RectText(..)
+        );
+        if keep_bare_shape {
+            let mut bare = ann;
+            if let Some(s) = bare.text_content_mut() {
+                s.clear();
+            }
+            self.push(bare);
+            return (true, true);
+        }
+        (true, false)
     }
 
     pub fn commit_text(&mut self) -> bool {
+        self.ime_composition = None;
         let Some(ann) = self.typing.take() else { return false };
         let keep = match &ann.shape {
             Shape::Text(_, s) => !s.trim().is_empty(),
-            Shape::Dimension(..) => true,
+            Shape::Dimension(..) | Shape::ArrowText(..) | Shape::RectText(..) => true,
             _ => false,
         };
         self.text_cursor = 0;
@@ -759,6 +952,7 @@ impl Editor {
                     // Không thay đổi gì thì trả về chỗ cũ mà không ghi lịch sử undo.
                     let pos = idx.min(self.annotations.len());
                     self.annotations.insert(pos, orig);
+                    self.bump_rev();
                     return false;
                 }
                 self.save_undo(before);
@@ -786,6 +980,120 @@ impl Editor {
 
     fn annotation(&self, shape: Shape, at: Point) -> Annotation {
         Annotation::new(shape, self.look(self.tool), self.monitor_at(at).scale)
+    }
+
+    /// Trả về chỉ số ký tự nếu `p` nằm trong hộp chữ đang gõ.
+    fn hit_typing_char(&self, p: Point, fonts: &Fonts) -> Option<usize> {
+        let ann = self.typing.as_ref()?;
+        let content = ann.text_content()?;
+        let c = ann.center();
+        let lp = if ann.angle.abs() >= 1e-4 { Annotation::rotate_point(p, c, -ann.angle) } else { p };
+        let font = fonts.text.as_ref().unwrap_or(&fonts.bold);
+        let s = ann.scale;
+        let lines: Vec<&str> = content.split('\n').collect();
+        match &ann.shape {
+            Shape::Text(origin, _) => {
+                let size = ann.look.text_size * s;
+                let step = paint::line_height(font, size);
+                let top = origin.y - step / 2.0;
+                let widest = lines.iter().map(|t| paint::text_width(font, size, t)).fold(0.0, f32::max);
+                let pad = 6.0 * s;
+                let box_a = Area {
+                    left: origin.x - pad,
+                    top: top - pad * 0.6,
+                    right: origin.x + widest.max(60.0 * s) + pad,
+                    bottom: top + step * lines.len().max(1) as f32 + pad * 0.6,
+                };
+                if !box_a.contains(lp) {
+                    return None;
+                }
+                let row = ((lp.y - top) / step).floor().clamp(0.0, (lines.len().saturating_sub(1)) as f32) as usize;
+                let col = paint::char_index_at(font, size, lines[row], lp.x - origin.x);
+                let base: usize = lines[..row].iter().map(|l| l.chars().count() + 1).sum();
+                Some(base + col)
+            }
+            Shape::ArrowText(..) | Shape::RectText(..) => {
+                let size = (ann.look.text_size * 0.85).max(13.0) * s;
+                let step = paint::line_height(font, size);
+                let widest = lines.iter().map(|t| paint::text_width(font, size, t)).fold(0.0, f32::max);
+                let total_h = step * lines.len().max(1) as f32;
+                let origin = callout_text_origin(&ann.shape, s, widest.max(48.0 * s), total_h, self.screen)?;
+                let top = origin.y - total_h / 2.0;
+                let pad = 6.0 * s;
+                let box_a = Area {
+                    left: origin.x - pad,
+                    top: top - pad * 0.6,
+                    right: origin.x + widest.max(48.0 * s) + pad,
+                    bottom: top + total_h + pad * 0.6,
+                };
+                if !box_a.contains(lp) {
+                    return None;
+                }
+                let row = ((lp.y - top) / step).floor().clamp(0.0, (lines.len().saturating_sub(1)) as f32) as usize;
+                let col = paint::char_index_at(font, size, lines[row], lp.x - origin.x);
+                let base: usize = lines[..row].iter().map(|l| l.chars().count() + 1).sum();
+                Some(base + col)
+            }
+            Shape::Dimension(tail, tip, _) => {
+                let (dx, dy) = (tip.x - tail.x, tip.y - tail.y);
+                let length = dx.hypot(dy);
+                if length < 1.0 {
+                    return None;
+                }
+                let font_size = (ann.look.text_size * s * 0.72).max(12.0 * s);
+                let text_w = paint::text_width(font, font_size, content);
+                let text_h = paint::line_height(font, font_size);
+                let pad_x = 7.0 * s;
+                let pad_y = 3.0 * s;
+                let box_w = (text_w + pad_x * 2.0).max(34.0 * s);
+                let box_h = text_h + pad_y * 2.0;
+                let split_gap = box_w + 6.0 * s;
+                let head = (ann.look.line * s * 4.0).min(length * 0.42);
+                let mut ang = dy.atan2(dx);
+                if ang > std::f32::consts::FRAC_PI_2 {
+                    ang -= std::f32::consts::PI;
+                } else if ang < -std::f32::consts::FRAC_PI_2 {
+                    ang += std::f32::consts::PI;
+                }
+                let lift = if length > split_gap + head * 2.0 { 0.0 } else { -(box_h * 0.72) };
+                let mid_x = (tail.x + tip.x) / 2.0 - ang.sin() * lift;
+                let mid_y = (tail.y + tip.y) / 2.0 + ang.cos() * lift;
+                let local = Annotation::rotate_point(lp, Point { x: mid_x, y: mid_y }, -ang);
+                let pill = Area {
+                    left: mid_x - box_w / 2.0,
+                    top: mid_y - box_h / 2.0,
+                    right: mid_x + box_w / 2.0,
+                    bottom: mid_y + box_h / 2.0,
+                };
+                if !pill.expanded(4.0 * s).contains(local) {
+                    return None;
+                }
+                let tx = mid_x - text_w / 2.0;
+                Some(paint::char_index_at(font, font_size, content, local.x - tx))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_ime_composition(&mut self, comp: Option<String>) -> Action {
+        if self.typing.is_none() {
+            let changed = self.ime_composition.take().is_some();
+            return if changed { Action::Redraw } else { Action::None };
+        }
+        let next = comp.filter(|s| !s.is_empty());
+        if self.ime_composition == next {
+            return Action::None;
+        }
+        self.ime_composition = next;
+        Action::Redraw
+    }
+
+    pub fn commit_ime(&mut self, text: &str) -> Action {
+        self.ime_composition = None;
+        if self.typing.is_none() || text.is_empty() {
+            return Action::Redraw;
+        }
+        self.paste_text(text)
     }
 
     fn press_button(&mut self, button: Button) -> Action {
@@ -849,11 +1157,23 @@ impl Editor {
                         let next = (ann.look.style + 1) % len;
                         ann.look.style = next;
                         match &ann.shape {
-                            Shape::Arrow(a, b) if next == 3 => {
-                                ann.shape = Shape::Dimension(*a, *b, String::new());
+                            Shape::Arrow(a, b)
+                            | Shape::Dimension(a, b, _)
+                            | Shape::ArrowText(a, b, _) => {
+                                let existing = ann.text_content().unwrap_or("").to_string();
+                                ann.shape = match next {
+                                    3 => Shape::Dimension(*a, *b, existing),
+                                    4 => Shape::ArrowText(*a, *b, existing),
+                                    _ => Shape::Arrow(*a, *b),
+                                };
                             }
-                            Shape::Dimension(a, b, _) if next != 3 => {
-                                ann.shape = Shape::Arrow(*a, *b);
+                            Shape::Rectangle(a, b) | Shape::RectText(a, b, _) => {
+                                let existing = ann.text_content().unwrap_or("").to_string();
+                                ann.shape = if next == 3 {
+                                    Shape::RectText(*a, *b, existing)
+                                } else {
+                                    Shape::Rectangle(*a, *b)
+                                };
                             }
                             _ => {}
                         }
@@ -870,6 +1190,9 @@ impl Editor {
             }
             Button::Undo => return self.key(Key::Undo),
             Button::Redo => return self.key(Key::Redo),
+            Button::Pin => return self.command(Command::Pin),
+            Button::ScrollCapture => return self.command(Command::ScrollCapture),
+            Button::RecordVideo => return self.command(Command::RecordVideo),
             Button::Copy => return self.key(Key::Copy),
             Button::Save => return self.key(Key::Save),
             Button::Close => return Action::Close,
@@ -953,8 +1276,9 @@ impl Editor {
         if self.is_dragging() {
             return Action::None;
         }
-        if self.cancel_typing() {
-            return Action::Redraw;
+        let (was_typing, mutated) = self.cancel_typing();
+        if was_typing {
+            return if mutated { self.edited() } else { Action::Redraw };
         }
         if self.selected_annotation.take().is_some() {
             return Action::Redraw;
@@ -971,9 +1295,24 @@ impl Editor {
         Action::None
     }
 
-    /// Nhấp đúp vào chú thích chữ hoặc mũi tên kích thước khi đang ở công cụ Di chuyển để sửa tại chỗ.
+    /// Nhấp đúp: chọn cả từ khi đang gõ chữ, hoặc mở sửa chú thích chữ / hình kèm chữ khi ở công cụ Di chuyển.
     pub fn double_click(&mut self, p: Point) -> Action {
-        if self.tool != Tool::Move || self.typing.is_some() || self.is_dragging() {
+        self.double_click_with(p, None)
+    }
+
+    pub fn double_click_with(&mut self, p: Point, fonts: Option<&Fonts>) -> Action {
+        if self.typing.is_some() {
+            if let Some(idx) = fonts.and_then(|f| self.hit_typing_char(p, f))
+                && let Some(text) = self.typing_text()
+            {
+                let (lo, hi) = paint::word_range_at(text, idx);
+                self.text_anchor = lo;
+                self.text_cursor = hi;
+                return Action::Redraw;
+            }
+            return Action::None;
+        }
+        if self.tool != Tool::Move || self.is_dragging() {
             return Action::None;
         }
         if let Some((idx, _)) = self
@@ -981,7 +1320,7 @@ impl Editor {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, a)| matches!(a.shape, Shape::Text(..) | Shape::Dimension(..)) && a.hit_test(p))
+            .find(|(_, a)| a.is_text_editable() && a.hit_test(p))
         {
             self.begin_edit_annotation(idx);
             return Action::Redraw;
@@ -996,6 +1335,30 @@ impl Editor {
             Command::Save => self.key(Key::Save),
             Command::Undo => self.key(Key::Undo),
             Command::Redo => self.key(Key::Redo),
+            Command::Pin => {
+                self.commit_text();
+                self.selected_annotation = None;
+                if self.selection.is_none() {
+                    return Action::None;
+                }
+                Action::Pin
+            }
+            Command::ScrollCapture => {
+                self.commit_text();
+                self.selected_annotation = None;
+                if self.selection.is_none() {
+                    return Action::None;
+                }
+                Action::ScrollCapture
+            }
+            Command::RecordVideo => {
+                self.commit_text();
+                self.selected_annotation = None;
+                if self.selection.is_none() {
+                    return Action::None;
+                }
+                Action::RecordVideo
+            }
             Command::Tool(tool) => {
                 if self.is_dragging() {
                     return Action::None;
@@ -1009,6 +1372,11 @@ impl Editor {
     }
 
     pub fn mouse_down(&mut self, p: Point) -> Action {
+        self.mouse_down_with(p, false, None)
+    }
+
+    pub fn mouse_down_with(&mut self, p: Point, ctrl: bool, fonts: Option<&Fonts>) -> Action {
+        self.ctrl_held = ctrl;
         if let Some(toolbar) = self.toolbar()
             && toolbar.panel.contains(p)
         {
@@ -1016,6 +1384,16 @@ impl Editor {
                 Some((button, _)) => self.press_button(*button),
                 None => Action::None,
             };
+        }
+        // Bấm vào chính khung chữ đang gõ -> đặt con trỏ / kéo bôi đen thay vì chốt chữ.
+        if self.typing.is_some()
+            && let Some(f) = fonts
+            && let Some(char_idx) = self.hit_typing_char(p, f)
+        {
+            self.text_cursor = char_idx;
+            self.text_anchor = char_idx;
+            self.drag = Drag::SelectingText;
+            return Action::Redraw;
         }
         let committed = self.commit_text();
         if let Some(selection) = self.selection {
@@ -1045,10 +1423,33 @@ impl Editor {
                         if let Some((idx, _)) =
                             self.annotations.iter().enumerate().rev().find(|(_, a)| a.hit_test(p))
                         {
-                            self.selected_annotation = Some(idx);
-                            let original = self.annotations[idx].clone();
-                            let before = self.annotations.clone();
-                            self.drag = Drag::MoveAnnotation { idx, grab: p, original, before };
+                            if ctrl {
+                                // Giữ Ctrl + kéo để nhân bản hình ngay tại chỗ.
+                                let before = self.annotations.clone();
+                                let cloned = self.annotations[idx].clone();
+                                let new_idx = self.annotations.len();
+                                self.annotations.push(cloned.clone());
+                                self.bump_rev();
+                                self.selected_annotation = Some(new_idx);
+                                self.drag = Drag::MoveAnnotation {
+                                    idx: new_idx,
+                                    grab: p,
+                                    original: cloned,
+                                    before,
+                                    duplicated: true,
+                                };
+                            } else {
+                                self.selected_annotation = Some(idx);
+                                let original = self.annotations[idx].clone();
+                                let before = self.annotations.clone();
+                                self.drag = Drag::MoveAnnotation {
+                                    idx,
+                                    grab: p,
+                                    original,
+                                    before,
+                                    duplicated: false,
+                                };
+                            }
                         } else {
                             self.selected_annotation = None;
                             self.drag = Drag::Moving { grab: p, original: selection };
@@ -1060,7 +1461,7 @@ impl Editor {
                             .iter()
                             .enumerate()
                             .rev()
-                            .find(|(_, a)| matches!(a.shape, Shape::Text(..) | Shape::Dimension(..)) && a.hit_test(p))
+                            .find(|(_, a)| a.is_text_editable() && a.hit_test(p))
                         {
                             self.begin_edit_annotation(idx);
                         } else {
@@ -1085,7 +1486,9 @@ impl Editor {
                             Tool::Marker => Shape::Marker(vec![p]),
                             Tool::Line => Shape::Line(p, p),
                             Tool::Arrow if self.style() == 3 => Shape::Dimension(p, p, String::new()),
+                            Tool::Arrow if self.style() == 4 => Shape::ArrowText(p, p, String::new()),
                             Tool::Arrow => Shape::Arrow(p, p),
+                            Tool::Rectangle if self.style() == 3 => Shape::RectText(p, p, String::new()),
                             Tool::Rectangle => Shape::Rectangle(p, p),
                             Tool::Ellipse => Shape::Ellipse(p, p),
                             _ => Shape::Pixelate(p, p),
@@ -1109,10 +1512,16 @@ impl Editor {
         Action::Redraw
     }
 
-    /// `constrain` là khi giữ Shift: đường 45 độ, hình vuông, hình tròn, xoay nấc 15°.
+    /// `constrain` là khi giữ Shift: đường 45 độ, hình vuông, hình tròn, xoay nấc 15°, dời thẳng hàng.
     pub fn mouse_move(&mut self, p: Point, constrain: bool) -> Action {
+        self.mouse_move_with(p, constrain, self.ctrl_held, None)
+    }
+
+    pub fn mouse_move_with(&mut self, p: Point, constrain: bool, ctrl: bool, fonts: Option<&Fonts>) -> Action {
         let screen = self.screen;
         let p = Point { x: p.x.clamp(0.0, screen.right), y: p.y.clamp(0.0, screen.bottom) };
+        let ctrl_changed = self.ctrl_held != ctrl;
+        self.ctrl_held = ctrl;
         self.cursor_pos = Some(p);
         match self.drag.clone() {
             Drag::None => {
@@ -1123,10 +1532,17 @@ impl Editor {
                 let hover = self
                     .toolbar()
                     .and_then(|t| t.buttons.iter().find(|(_, a)| a.contains(p)).map(|(b, _)| *b));
-                if hover == self.hover {
+                if hover == self.hover && !ctrl_changed {
                     return Action::None;
                 }
                 self.hover = hover;
+            }
+            Drag::SelectingText => {
+                if let Some(f) = fonts
+                    && let Some(char_idx) = self.hit_typing_char(p, f)
+                {
+                    self.text_cursor = char_idx;
+                }
             }
             Drag::Selecting { start, .. } => {
                 if (p.x - start.x).abs() >= 3.0 || (p.y - start.y).abs() >= 3.0 {
@@ -1163,10 +1579,16 @@ impl Editor {
                 if let Some(draft) = &mut self.draft {
                     match &mut draft.shape {
                         Shape::Pen(points) | Shape::Marker(points) => points.push(p),
-                        Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Dimension(a, b, _) => {
+                        Shape::Line(a, b)
+                        | Shape::Arrow(a, b)
+                        | Shape::Dimension(a, b, _)
+                        | Shape::ArrowText(a, b, _) => {
                             *b = if constrain { snap_angle(*a, p) } else { p };
                         }
-                        Shape::Rectangle(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
+                        Shape::Rectangle(a, b)
+                        | Shape::RectText(a, b, _)
+                        | Shape::Ellipse(a, b)
+                        | Shape::Pixelate(a, b) => {
                             *b = if constrain { snap_square(*a, p) } else { p };
                         }
                         Shape::Text(..) | Shape::Number(..) => {}
@@ -1175,23 +1597,47 @@ impl Editor {
             }
             Drag::MoveAnnotation { idx, grab, original, .. } => {
                 if let Some(target) = self.annotations.get_mut(idx) {
+                    let (mut dx, mut dy) = (p.x - grab.x, p.y - grab.y);
+                    if constrain {
+                        if dx.abs() >= dy.abs() {
+                            dy = 0.0;
+                        } else {
+                            dx = 0.0;
+                        }
+                    }
                     let mut moved = original;
-                    moved.translate(p.x - grab.x, p.y - grab.y);
+                    moved.translate(dx, dy);
                     *target = moved;
+                    self.bump_rev();
                 }
             }
             Drag::ResizeAnnotation { idx, handle, original, .. } => {
                 if let Some(target) = self.annotations.get_mut(idx) {
                     let mut updated = original.clone();
                     match (&mut updated.shape, handle) {
-                        (Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Dimension(a, b, _), AnnHandle::Start) => {
+                        (
+                            Shape::Line(a, b)
+                            | Shape::Arrow(a, b)
+                            | Shape::Dimension(a, b, _)
+                            | Shape::ArrowText(a, b, _),
+                            AnnHandle::Start,
+                        ) => {
                             *a = if constrain { snap_angle(*b, p) } else { p };
                         }
-                        (Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Dimension(a, b, _), AnnHandle::End) => {
+                        (
+                            Shape::Line(a, b)
+                            | Shape::Arrow(a, b)
+                            | Shape::Dimension(a, b, _)
+                            | Shape::ArrowText(a, b, _),
+                            AnnHandle::End,
+                        ) => {
                             *b = if constrain { snap_angle(*a, p) } else { p };
                         }
                         (
-                            Shape::Rectangle(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b),
+                            Shape::Rectangle(a, b)
+                            | Shape::RectText(a, b, _)
+                            | Shape::Ellipse(a, b)
+                            | Shape::Pixelate(a, b),
                             AnnHandle::Corner(sx, sy),
                         ) => {
                             let bounds = Area::from_points(*a, *b);
@@ -1212,6 +1658,7 @@ impl Editor {
                         _ => {}
                     }
                     *target = updated;
+                    self.bump_rev();
                 }
             }
             Drag::RotateAnnotation { idx, center, start_angle, base_angle, original, .. } => {
@@ -1234,6 +1681,7 @@ impl Editor {
                         }
                     }
                     *target = rotated;
+                    self.bump_rev();
                 }
             }
         }
@@ -1242,6 +1690,7 @@ impl Editor {
 
     pub fn mouse_up(&mut self) -> Action {
         match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::SelectingText => return Action::Redraw,
             Drag::Selecting { window, .. } => {
                 if self.selection.is_some_and(|s| s.width() < 3.0 && s.height() < 3.0)
                     && let Some(w) = window
@@ -1271,8 +1720,13 @@ impl Editor {
                     return self.edited();
                 }
             }
-            Drag::MoveAnnotation { idx, original, before, .. }
-            | Drag::ResizeAnnotation { idx, original, before, .. }
+            Drag::MoveAnnotation { idx, original, before, duplicated, .. } => {
+                if duplicated || self.annotations.get(idx).is_some_and(|cur| cur != &original) {
+                    self.save_undo(before);
+                    return self.edited();
+                }
+            }
+            Drag::ResizeAnnotation { idx, original, before, .. }
             | Drag::RotateAnnotation { idx, original, before, .. } => {
                 if self.annotations.get(idx).is_some_and(|cur| cur != &original) {
                     self.save_undo(before);
@@ -1281,8 +1735,16 @@ impl Editor {
             }
             Drag::Drawing => {
                 if let Some(draft) = self.draft.take() {
-                    if let Shape::Dimension(a, b, _) = &draft.shape {
+                    if let Shape::Dimension(a, b, _) | Shape::ArrowText(a, b, _) = &draft.shape {
                         if (a.x - b.x).hypot(a.y - b.y) >= 8.0 {
+                            self.typing = Some(draft);
+                            self.text_cursor = 0;
+                            self.text_anchor = 0;
+                        }
+                        return Action::Redraw;
+                    }
+                    if let Shape::RectText(a, b, _) = &draft.shape {
+                        if (a.x - b.x).abs() >= 6.0 && (a.y - b.y).abs() >= 6.0 {
                             self.typing = Some(draft);
                             self.text_cursor = 0;
                             self.text_anchor = 0;
@@ -1333,15 +1795,15 @@ impl Editor {
     }
 
     pub fn paste_text(&mut self, incoming: &str) -> Action {
-        let is_dim = matches!(self.typing, Some(Annotation { shape: Shape::Dimension(..), .. }));
-        let cleaned: String = incoming
-            .chars()
-            .filter(|c| *c != '\r')
-            .map(|c| if is_dim && c == '\n' { ' ' } else { c })
-            .collect();
         if self.typing.is_none() {
             return Action::None;
         }
+        let allow_nl = self.typing_allows_newlines();
+        let cleaned: String = incoming
+            .chars()
+            .filter(|c| *c != '\r')
+            .map(|c| if !allow_nl && c == '\n' { ' ' } else { c })
+            .collect();
         self.delete_text_selection();
         let cursor = self.text_cursor;
         let Some(text) = self.typing_text_mut() else { return Action::None };
@@ -1431,11 +1893,10 @@ impl Editor {
 
     /// Ký tự từ WM_CHAR. Bộ gõ (Unikey, Telex của Windows) gửi Backspace (8) rồi ký tự mới.
     pub fn character(&mut self, c: char) -> Action {
-        let is_dim = match &self.typing {
-            Some(Annotation { shape: Shape::Dimension(..), .. }) => true,
-            Some(Annotation { shape: Shape::Text(..), .. }) => false,
-            _ => return Action::None,
-        };
+        if self.typing.is_none() {
+            return Action::None;
+        }
+        let allow_nl = self.typing_allows_newlines();
         match c {
             '\u{8}' => {
                 if !self.delete_text_selection() && self.text_cursor > 0 {
@@ -1450,7 +1911,7 @@ impl Editor {
                 }
             }
             '\r' | '\n' => {
-                if is_dim {
+                if !allow_nl {
                     return Action::None;
                 }
                 self.delete_text_selection();
@@ -1480,8 +1941,9 @@ impl Editor {
     pub fn key(&mut self, key: Key) -> Action {
         match key {
             Key::Escape => {
-                if self.cancel_typing() {
-                    return Action::Redraw;
+                let (was_typing, mutated) = self.cancel_typing();
+                if was_typing {
+                    return if mutated { self.edited() } else { Action::Redraw };
                 }
                 if self.selected_annotation.take().is_some() {
                     return Action::Redraw;
@@ -1538,13 +2000,15 @@ impl Editor {
                 Action::None
             }
             Key::Undo => {
-                if self.cancel_typing() {
-                    return Action::Redraw;
+                let (was_typing, mutated) = self.cancel_typing();
+                if was_typing {
+                    return if mutated { self.edited() } else { Action::Redraw };
                 }
                 if let Some(prev) = self.undo_stack.pop() {
                     let current = std::mem::replace(&mut self.annotations, prev);
                     self.redo_stack.push(current);
                     self.selected_annotation = None;
+                    self.bump_rev();
                     return self.edited();
                 }
                 Action::Redraw
@@ -1554,14 +2018,23 @@ impl Editor {
                     let current = std::mem::replace(&mut self.annotations, next);
                     self.undo_stack.push(current);
                     self.selected_annotation = None;
+                    self.bump_rev();
                     return self.edited();
                 }
                 Action::Redraw
             }
-            Key::Left => self.nudge(-1.0, 0.0),
-            Key::Right => self.nudge(1.0, 0.0),
-            Key::Up => self.nudge(0.0, -1.0),
-            Key::Down => self.nudge(0.0, 1.0),
+            Key::Left | Key::Right | Key::Up | Key::Down => {
+                let (dx, dy) = match key {
+                    Key::Left => (-1, 0),
+                    Key::Right => (1, 0),
+                    Key::Up => (0, -1),
+                    _ => (0, 1),
+                };
+                if self.ctrl_held && (self.selection.is_none() || self.is_selecting_or_resizing()) {
+                    return Action::MoveCursor(dx, dy);
+                }
+                self.nudge(dx as f32, dy as f32)
+            }
         }
     }
 }
@@ -1847,6 +2320,25 @@ mod tests {
     }
 
     #[test]
+    fn close_preserves_clipboard_synced_state() {
+        let mut e = Editor::new(1920.0, 1080.0, Vec::new());
+        assert_eq!(drag(&mut e, point(100.0, 100.0), point(500.0, 400.0)), Action::RedrawAndSyncClipboard);
+        assert_eq!(e.key(Key::Escape), Action::Close);
+        assert!(e.clipboard_synced && e.selection.is_some());
+        assert_eq!(e.press_button(Button::Close), Action::Close);
+        assert!(e.clipboard_synced && e.selection.is_some());
+
+        assert_eq!(e.right_click(), Action::Redraw);
+        assert!(!e.clipboard_synced && e.selection.is_none());
+        assert_eq!(e.right_click(), Action::Close);
+        assert!(!e.clipboard_synced);
+
+        e.set_initial_selection(Area { left: 100.0, top: 100.0, right: 500.0, bottom: 400.0 });
+        assert_eq!(e.key(Key::Escape), Action::Close);
+        assert!(!e.clipboard_synced);
+    }
+
+    #[test]
     fn click_outside_keeps_annotations() {
         let mut e = selected();
         e.tool = Tool::Number;
@@ -1920,6 +2412,9 @@ mod tests {
         assert_eq!(e.style(), 3);
         assert_eq!(e.style_name(), Some("Kích thước"));
         e.press_button(Button::Style);
+        assert_eq!(e.style(), 4);
+        assert_eq!(e.style_name(), Some("Kèm chữ"));
+        e.press_button(Button::Style);
         assert_eq!(e.style(), 0);
         // Bấm lặp phím tắt công cụ đang chọn cũng xoay qua kiểu.
         assert_eq!(e.command(Command::Tool(Tool::Arrow)), Action::Redraw);
@@ -1969,5 +2464,116 @@ mod tests {
         e.settings.theme = Theme::Dark;
         e.system_dark = false;
         assert!(e.is_dark());
+    }
+
+    #[test]
+    fn arrow_text_and_rect_text_commit_and_esc_keeps_bare_shape() {
+        let mut e = selected();
+        // Arrow style 4 = Kèm chữ.
+        for _ in 0..4 {
+            e.command(Command::Tool(Tool::Arrow));
+        }
+        assert_eq!(e.style(), 4);
+        assert_eq!(drag(&mut e, point(200.0, 250.0), point(400.0, 250.0)), Action::Redraw);
+        assert!(matches!(e.typing.as_ref().map(|a| &a.shape), Some(Shape::ArrowText(..))));
+        for c in "Ghi chú".chars() {
+            e.character(c);
+        }
+        assert_eq!(e.key(Key::Enter), Action::RedrawAndSyncClipboard);
+        assert!(matches!(&e.annotations[0].shape, Shape::ArrowText(_, _, s) if s == "Ghi chú"));
+
+        // Vẽ ArrowText mới rồi nhấn Esc -> vẫn giữ lại mũi tên sạch (chữ rỗng).
+        drag(&mut e, point(200.0, 320.0), point(400.0, 320.0));
+        e.character('X');
+        assert_eq!(e.key(Key::Escape), Action::RedrawAndSyncClipboard);
+        assert!(matches!(&e.annotations[1].shape, Shape::ArrowText(_, _, s) if s.is_empty()));
+
+        // RectText (Rectangle style 3).
+        e.command(Command::Tool(Tool::Rectangle));
+        for _ in 0..3 {
+            e.command(Command::Tool(Tool::Rectangle));
+        }
+        assert_eq!(e.style(), 3);
+        drag(&mut e, point(300.0, 380.0), point(500.0, 480.0));
+        assert!(matches!(e.typing.as_ref().map(|a| &a.shape), Some(Shape::RectText(..))));
+        for c in "Lỗi UI".chars() {
+            e.character(c);
+        }
+        assert_eq!(e.key(Key::Enter), Action::RedrawAndSyncClipboard);
+        assert!(matches!(&e.annotations[2].shape, Shape::RectText(_, _, s) if s == "Lỗi UI"));
+    }
+
+    #[test]
+    fn ctrl_drag_duplicates_annotation_and_shift_locks_axis() {
+        let mut e = selected();
+        e.command(Command::Tool(Tool::Rectangle));
+        drag(&mut e, point(200.0, 200.0), point(350.0, 300.0));
+        let rev_before = e.annotations_rev;
+        assert_eq!(e.annotations.len(), 1);
+        assert!(!e.is_pristine());
+
+        e.command(Command::Tool(Tool::Move));
+        // Giữ Ctrl kéo lệch ngang nhiều hơn dọc + giữ Shift -> khoá trục ngang.
+        e.mouse_down_with(point(250.0, 250.0), true, None);
+        e.mouse_move_with(point(350.0, 265.0), true, true, None);
+        assert_eq!(e.mouse_up(), Action::RedrawAndSyncClipboard);
+        assert_eq!(e.annotations.len(), 2);
+        assert!(e.annotations_rev > rev_before);
+        assert_eq!(e.annotations[1].approx_bounds().left, 300.0);
+        assert_eq!(e.annotations[1].approx_bounds().top, 200.0);
+
+        // Undo xoá bản sao, giữ bản gốc.
+        assert_eq!(e.key(Key::Undo), Action::RedrawAndSyncClipboard);
+        assert_eq!(e.annotations.len(), 1);
+    }
+
+    #[test]
+    fn magnifier_and_pixelate_hides_colors_and_new_commands() {
+        let mut e = Editor::new(1920.0, 1080.0, Vec::new());
+        assert!(e.is_pristine());
+        assert!(!e.show_magnifier());
+        assert_eq!(e.set_ctrl(true), Action::Redraw);
+        assert!(e.show_magnifier());
+        assert_eq!(e.key(Key::Right), Action::MoveCursor(1, 0));
+
+        e.set_ctrl(false);
+        drag(&mut e, point(100.0, 100.0), point(900.0, 600.0));
+        assert!(!e.show_magnifier());
+        assert_eq!(e.command(Command::Pin), Action::Pin);
+        assert_eq!(e.command(Command::ScrollCapture), Action::ScrollCapture);
+        assert_eq!(e.command(Command::RecordVideo), Action::RecordVideo);
+
+        e.command(Command::Tool(Tool::Pixelate));
+        let tb = e.toolbar().unwrap();
+        assert!(!tb.buttons.iter().any(|(b, _)| matches!(b, Button::Color(_))));
+        // Chuyển sang Che đặc -> hiện lại bảng màu.
+        e.press_button(Button::Style);
+        let tb2 = e.toolbar().unwrap();
+        assert!(tb2.buttons.iter().any(|(b, _)| matches!(b, Button::Color(_))));
+    }
+
+    #[test]
+    fn mouse_text_selection_double_click_and_ime() {
+        let regular = ab_glyph::FontVec::try_from_vec(
+            std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap(),
+        )
+        .unwrap();
+        let bold = ab_glyph::FontVec::try_from_vec(
+            std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf").unwrap(),
+        )
+        .unwrap();
+        let fonts = Fonts { regular, bold, text: None };
+        let mut e = selected();
+        e.command(Command::Tool(Tool::Text));
+        e.mouse_down_with(point(200.0, 200.0), false, Some(&fonts));
+        e.paste_text("Xin chao ban");
+        let w_xin = paint::text_width(&fonts.bold, 22.0, "Xin ch");
+        e.double_click_with(point(200.0 + w_xin, 200.0), Some(&fonts));
+        assert_eq!((e.text_anchor, e.text_cursor), (4, 8)); // "chao"
+        assert_eq!(e.set_ime_composition(Some("chào".into())), Action::Redraw);
+        assert_eq!(e.ime_composition.as_deref(), Some("chào"));
+        assert_eq!(e.commit_ime("chào"), Action::Redraw);
+        assert!(e.ime_composition.is_none());
+        assert_eq!(e.typing_text(), Some("Xin chào ban"));
     }
 }

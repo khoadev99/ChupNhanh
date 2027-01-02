@@ -1,44 +1,38 @@
 # Chụp Nhanh
 
-App chụp màn hình cho Windows, viết bằng Rust (Win32 + tiny-skia). Phiên bản **0.8.0**.
+App chụp màn hình, chụp cuộn & quay video cho Windows, viết bằng Rust (Win32 + tiny-skia). Phiên bản **0.9.0**.
 
 Mã nguồn & phát hành: https://github.com/khoadev99/ChupNhanh
 
-## Tính năng mới ở 0.8.0
-- **Tab Lưu ảnh**: xem ảnh thu nhỏ của thư mục lưu nhanh, bấm để mở, chuột phải để chép. Ảnh lưu được xếp vào thư mục con theo tháng (`2027-01`).
-- **Cài đặt dễ nhìn hơn**: chữ lớn hơn, thanh trượt kèm xem trước, hình minh hoạ cho từng kiểu vẽ.
-- Bảng màu thanh công cụ thêm/bớt được (2–12 màu); độ tối ngoài vùng chọn mặc định 60%.
+## Tính năng mới ở 0.9.0
+- **Hiệu năng & dung lượng**: chụp màn hình + làm mờ nền 1 lượt (SWAR), `DIBSection` bền vững chỉ `BitBlt` đúng vùng thay đổi (`RenderCache`), `auto_copy` chạy nền bất đồng bộ (gom thao tác 100ms), tối ưu kích thước binary (`opt-level = "s"`, `panic = "abort"`).
+- **Chú thích & UX chụp ảnh**:
+  - Giữ **`Ctrl`** để bật **kính lúp 15×15 pixel** (mã màu HEX, toạ độ), **làm chậm chuột 0.25×** khi kéo vùng chọn và **`Ctrl+Mũi tên`** nhích trỏ từng 1px.
+  - **Viền chữ thông minh** (smart halo tự bật khi tương phản chữ/nền < 3.5:1), đường thẳng/khung **pixel-snapped** sắc nét.
+  - **Mũi tên kèm chữ (`ArrowText`)** và **Khung kèm chữ (`RectText`)** (`Esc` giữ lại hình rỗng).
+  - **`Ctrl+Kéo`** để nhân bản nhanh hình chú thích (kết hợp `Shift` khoá trục).
+  - Đặt con trỏ chữ & kéo bôi đen bằng chuột, nhấp đúp chọn từ, hỗ trợ gõ **Telex IME** động qua `imm32.dll` (song song Unikey).
+  - Thanh công cụ gọn 30px (ẩn bảng màu khi ở chế độ che đen `Pixelate`), bấm lại phím chụp khi chưa khoanh/vẽ để chụp khung mới.
+  - Tuỳ chọn **Luôn hỏi nơi lưu**, tự đồng bộ đường dẫn khởi động cùng Windows khi cập nhật, báo lỗi rõ khi thư mục Portable chỉ đọc.
+- **Thông báo kiểu Windows Snip & Sketch**: chụp ảnh, chụp cuộn hoặc quay video xong sẽ hiện thẻ thông báo nổi (không cướp focus, ẩn khỏi ảnh chụp/video qua `WDA_EXCLUDEFROMCAPTURE`) kèm ảnh xem trước, dung lượng, tạm dừng tự ẩn khi rê chuột và 2 nút hành động nhanh (*Mở ảnh/Phát video/Lưu ảnh…* và *Mở thư mục/Ghim ảnh*).
+- **Đặt tên tệp gọn gàng**: ảnh dùng `img_YYYYMMDD_HHmmss.png`, video dùng `video_YYYYMMDD_HHmmss.mp4`.
+- **Giao diện tinh chỉnh & dễ đọc**: nền Light/Dark ngả nhẹ theo màu chủ đạo (tránh đen/trắng thuần), cỡ chữ tăng `+1px` toàn app, tab **Công cụ** thiết kế lại gọn gàng (loại bỏ khoảng trống lớn khi dùng màu chung, viền nhẹ hơn, icon sắc nét, ô xem trước bo góc đồng bộ nền).
+- **Ghim ảnh nổi (`Ctrl+P`)**: nhiều cửa sổ topmost độc lập, kéo thả, cuộn zoom `0.25×..=4.0×`, `Ctrl+Cuộn` chỉnh độ mờ `20%..=100%`, nút `×` khi di chuột, nhấp đúp/`Esc` đóng, menu chuột phải & mục *Đóng tất cả ảnh ghim (N)* ở khay.
+- **Chụp cuộn trang dài (`Ctrl+D`)**: tự động lọc header/footer đứng yên (sticky), 4 viền mảnh xuyên chuột, thanh trạng thái trực tiếp (cảnh báo cam khi cuộn quá nhanh), giới hạn an toàn 32.768 px.
+- **Quay video MP4 H.264/AAC (`Ctrl+R`)**: dùng Media Foundation & WASAPI động (30/60 fps, âm thanh hệ thống + mic, luôn giữ luồng tiếng đồng bộ), **`Alt+P`** tạm dừng/tiếp tục (không tính khoảng dừng vào timeline), vẽ/làm mờ trực tiếp lên lớp phủ `WDA_EXCLUDEFROMCAPTURE`, 6 hiệu ứng chuột + con trỏ to 6 màu tự khôi phục `SPI_SETCURSORS`, chốt file an toàn khi Windows Sleep (`PBT_APMSUSPEND`).
 
-## Tính năng mới ở 0.7.0 (tối ưu hiệu năng & UX lấy cảm hứng từ UniCap)
-- **Tối ưu tốc độ mở & RAM khi auto-copy**:
-  - `render::export()` cắt trước đúng vùng chọn (`clone_rect`) rồi mới vẽ chú thích theo độ dịch `(-left, -top)`, giảm 10–30× băng thông bộ nhớ mỗi thao tác.
-  - Cache font chữ theo chỉ số trong `App` (không đọc lại `.ttf` từ đĩa mỗi lần bấm phím chụp).
-  - Bỏ `background.clone()` dư khi tạo khung `frame`.
-- **Chụp 1 cửa sổ bằng 1 click**: rê chuột tới cửa sổ nào là làm sáng đúng khung viền thực tế (`DWMWA_EXTENDED_FRAME_BOUNDS`, bỏ qua cửa sổ `DWMWA_CLOAKED`), nhấp 1 cái để chụp ngay cả cửa sổ; kéo chuột vẫn chọn vùng tự do.
-- **Chọn, dời, đổi kích thước, xoay & xoá hình đã vẽ**: ở công cụ **Di chuyển (`V`)**, bấm trực tiếp vào bất kỳ chú thích nào để dời, kéo đầu mút/góc, kéo nút tròn phía trên để xoay (giữ `Shift` bắt nấc **15°**), đổi màu/độ dày/kiểu trực tiếp trên thanh công cụ, nhấn `Delete` xoá riêng hình đó, hoàn tác/làm lại (`Ctrl+Z`/`Ctrl+Y`) đầy đủ tới 50 bước.
-- **Sửa chữ tại chỗ & con trỏ văn bản đầy đủ**: nhấp vào chữ đã vẽ (khi ở `T`) hoặc nhấp đúp (khi ở `V`) để sửa ngay; hỗ trợ `Left`/`Right`/`Home`/`End`/`Delete`, giữ `Shift` bôi đen, `Ctrl+Mũi tên` nhảy từ, `Ctrl+A` chọn hết, `Ctrl+Enter` chép & đóng ngay cả khi đang gõ; vẫn tương thích hoàn toàn với Unikey/Telex.
-- **Mũi tên ghi kích thước (`<-- 1200 mm -->`)**: kiểu thứ 4 của công cụ **Mũi tên** (`A` bấm lặp), có 2 vạch chặn vuông góc và nhãn tự xoay xuôi mắt đọc.
-- **Thao tác nhanh & tiện ích**:
-  - **Lăn chuột** đổi độ dày nét / cỡ chữ ngay lập tức (hoặc đổi trực tiếp trên hình đang chọn).
-  - **Bấm lặp phím tắt công cụ** (vd `A`, `R`, `O`, `L`...) để xoay qua các kiểu vẽ.
-  - **`Ctrl+A`** chọn cả màn hình đang trỏ chuột; **`Ctrl+Enter`** chép & đóng ngay.
-  - **Ghi nhớ vùng chọn lần trước** (tuỳ chọn trong *Cài đặt → Chung*).
-  - **Chế độ Portable**: nếu đặt `settings.txt` hoặc `portable.txt` cạnh `ChupNhanh.exe`, app tự lưu/đọc cấu hình ngay trong thư mục đó thay vì `%APPDATA%`.
-
-## Tính năng nổi bật từ 0.6.0 & trước đó
-- **Tự kiểm tra & cập nhật ngay trong app** (**Cài đặt → Chung → Phiên bản**): dùng **WinHTTP** gốc của Windows, tải `ChupNhanh.exe` kèm thanh tiến trình `%`, xác thực chữ ký PE (`MZ` + `PE\0\0`), đổi tên an toàn có rollback và tự khởi động lại.
-- **Mặc định công cụ Mũi tên (`Tool::Arrow`)** và **tự động chép clipboard** sau khi chụp và sau mỗi thao tác chỉnh sửa (nhãn `· Đã chép`).
-- **Ưu tiên `Win+Shift+S` cao hơn Snip & Sketch**: hybrid `RegisterHotKey` + hook `WH_KEYBOARD_LL` tránh bật Start Menu.
-- **Dark Mode**: *Theo hệ thống* / *Sáng* / *Tối* đồng bộ thanh tiêu đề Windows 10/11; màu nhấn mặc định **Magenta (`#D91698`)**.
-- **Bấm biểu tượng khay/taskbar để mở Cài đặt**; chuột phải ở khay để chụp nhanh, chụp sau 3 giây hoặc thoát.
+## Tính năng nổi bật từ 0.8.0 & trước đó
+- **Tab Lưu ảnh theo thư mục tháng/năm**: mặc định hiển thị các thư mục tháng (`Tháng 01/2027`...) kèm số ảnh/video và tổng dung lượng; bấm vào thư mục để xem tệp bên trong (kèm dung lượng từng tệp và nút *← Quay lại*), bấm để mở, chuột phải để chép ảnh (hoặc mở thư mục chứa video).
+- **Cài đặt dễ nhìn hơn**: chữ lớn hơn, thanh trượt kèm xem trước, hình minh hoạ cho từng kiểu vẽ, bảng màu 2–12 màu.
+- **Chụp 1 cửa sổ bằng 1 click**, **Chọn/dời/xoay/xoá hình đã vẽ** (`V`), **Mũi tên kích thước**, **Tự kiểm tra & cập nhật qua WinHTTP**, ưu tiên `Win+Shift+S`, **Dark Mode** đồng bộ Windows 10/11, **Chế độ Portable** (`settings.txt` hoặc `portable.txt` cạnh file exe).
 
 ## Dùng
 - Chạy `ChupNhanh.exe`: app nằm ở khay hệ thống. Bấm biểu tượng (hoặc mở lại từ taskbar) để mở **Cài đặt**.
 - Bấm **`Win+Shift+S`**, **`PrtSc`**, nút **Chụp ngay**, hoặc chuột phải ở khay > *Chụp màn hình* / *Chụp sau 3 giây*.
 - Rê chuột nhấp vào một cửa sổ để chụp nhanh cửa sổ đó, hoặc kéo để chọn vùng, hoặc `Ctrl+A` chọn cả màn hình.
-- Phím tắt khi đang chụp: `Enter`/`Ctrl+C` chép & đóng · `Ctrl+Enter` chép ngay khi đang gõ · `Ctrl+S` lưu PNG · `Ctrl+Z`/`Ctrl+Y` hoàn tác/làm lại · `Delete` xoá hình đang chọn · Mũi tên dịch 1px (`Shift`: 10px) · Lăn chuột đổi độ dày/cỡ chữ · `Esc`/chuột phải đóng.
-- Phím công cụ (đổi được, bấm lặp để đổi kiểu): `V` chọn/di chuyển, `P` bút, `L` đường thẳng, `A` mũi tên (có *Kích thước*), `R` chữ nhật, `O` ellipse, `M` đánh dấu, `T` chữ, `N` đánh số, `B` làm mờ.
-- Cấu hình nằm ở `%APPDATA%\ChupNhanh\settings.txt` (hoặc ngay cạnh `ChupNhanh.exe` nếu có file `settings.txt` / `portable.txt`).
+- Phím tắt khi đang chụp: `Enter`/`Ctrl+C` chép & đóng · `Ctrl+Enter` chép ngay khi đang gõ · `Ctrl+S` lưu PNG · **`Ctrl+P` ghim ảnh nổi** · **`Ctrl+D` chụp cuộn** · **`Ctrl+R` quay video MP4** (**`Alt+P`** tạm dừng/tiếp tục khi đang quay) · giữ `Ctrl` kính lúp & làm chậm chuột · `Ctrl+Kéo` nhân bản hình · `Ctrl+Z`/`Ctrl+Y` hoàn tác/làm lại · `Delete` xoá hình đang chọn · Mũi tên dịch 1px (`Shift`: 10px) · Lăn chuột đổi độ dày/cỡ chữ · `Esc`/chuột phải đóng.
+- Phím công cụ (đổi được, bấm lặp để đổi kiểu): `V` chọn/di chuyển, `P` bút, `L` đường thẳng, `A` mũi tên (có *Kích thước* & *Kèm chữ*), `R` chữ nhật (có *Kèm chữ*), `O` ellipse, `M` đánh dấu, `T` chữ, `N` đánh số, `B` làm mờ.
+- Cấu hình nằm ở `%APPDATA%\ChupNhanh\settings.txt` (hoặc ngay cạnh `ChupNhanh.exe` nếu có file `settings.txt` / `portable.txt`). Video mặc định lưu ở thư mục lưu nhanh (hoặc `Captures\` khi Portable, hoặc `%USERPROFILE%\Videos\ChupNhanh`).
 
 ## Build
 ```sh

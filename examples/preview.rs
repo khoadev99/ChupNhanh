@@ -1,12 +1,15 @@
-//! Dựng lại cảnh chụp màn hình (chọn cửa sổ, mũi tên kích thước, hình xoay/đang chọn) và 4 thẻ cài đặt.
+//! Dựng lại cảnh chụp màn hình (chọn cửa sổ, kính lúp Ctrl, callout kèm chữ, viền chữ thông minh) và 5 thẻ cài đặt.
+use std::path::PathBuf;
+
 use ab_glyph::FontVec;
 use chupnhanh::editor::*;
 use chupnhanh::paint::{self, Fonts};
-use chupnhanh::panel::{HEIGHT, Panel, Tab, WIDTH};
+use chupnhanh::panel::{HEIGHT, Hit, Panel, Tab, WIDTH};
 use chupnhanh::render;
-use chupnhanh::settings::{Command, Settings, Theme};
+use chupnhanh::settings::{Command, DEFAULT_MAGENTA, Settings, Theme};
+use chupnhanh::toast::{OUTER_HEIGHT, OUTER_WIDTH, ToastHit, ToastKind, ToastModel};
 use chupnhanh::update::{ReleaseInfo, UpdateState};
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 fn font(name: &str) -> FontVec {
     FontVec::try_from_vec(std::fs::read(format!("/usr/share/fonts/truetype/dejavu/{name}")).unwrap()).unwrap()
@@ -37,10 +40,21 @@ fn render_window_hover(prefix: &str, fonts: &Fonts) {
     let mut e = Editor::with_settings(960.0, 540.0, Vec::new(), Settings { theme: Theme::Dark, ..Settings::default() });
     e.windows = vec![win];
     e.mouse_move(Point { x: 420.0, y: 260.0 }, false);
-    let dim = render::dimmed(&bg, 50);
+    let dim = render::dimmed(&bg, 60);
     let mut frame = bg.clone();
     render::frame(&mut frame, &e, &bg, &dim, fonts);
     save_bgra_png(&mut frame, &format!("{prefix}.window_hover.png"));
+}
+
+fn render_magnifier(prefix: &str, fonts: &Fonts) {
+    let bg = make_bg(Theme::Light, fonts);
+    let mut e = Editor::with_settings(960.0, 540.0, Vec::new(), Settings { theme: Theme::Dark, ..Settings::default() });
+    e.mouse_move_with(Point { x: 295.0, y: 256.0 }, false, true, Some(fonts));
+    let _ = e.set_ctrl(true);
+    let dim = render::dimmed(&bg, 60);
+    let mut frame = bg.clone();
+    render::frame(&mut frame, &e, &bg, &dim, fonts);
+    save_bgra_png(&mut frame, &format!("{prefix}.magnifier.png"));
 }
 
 fn render_overlay(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
@@ -71,18 +85,43 @@ fn render_overlay(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
     }
     e.commit_text();
 
+    // Mũi tên kèm chữ (style 4).
+    e.command(Command::Tool(Tool::Arrow));
+    drag(&mut e, p(535.0, 305.0), p(465.0, 265.0));
+    for c in "Chú thích".chars() {
+        e.character(c);
+    }
+    e.commit_text();
+
+    // Khung chữ nhật kèm chữ (style 3).
+    e.command(Command::Tool(Tool::Rectangle));
+    e.command(Command::Tool(Tool::Rectangle));
+    e.command(Command::Tool(Tool::Rectangle));
+    e.command(Command::Tool(Tool::Rectangle));
+    drag(&mut e, p(560.0, 200.0), p(695.0, 232.0));
+    for c in "Quan trọng".chars() {
+        e.character(c);
+    }
+    e.commit_text();
+
     e.tool = Tool::Number;
     e.mouse_down(p(637.0, 239.0));
     e.tool = Tool::Pixelate;
     drag(&mut e, p(380.0, 285.0), p(520.0, 345.0));
     e.tool = Tool::Marker;
     drag(&mut e, p(180.0, 373.0), p(330.0, 373.0));
+
+    // Chữ tương phản thấp trên nền để thấy viền chữ thông minh (smart halo).
     e.tool = Tool::Text;
-    e.mouse_down(p(651.0, 347.0));
-    for c in "Đơn này bị lỗi".chars() {
+    let low_contrast = if theme == Theme::Dark { (42, 46, 56) } else { (252, 252, 255) };
+    e.mouse_down(p(642.0, 347.0));
+    for c in "Viền chữ thông minh".chars() {
         e.character(c);
     }
     e.commit_text();
+    if let Some(a) = e.annotations.last_mut() {
+        a.look.color = low_contrast;
+    }
 
     // Chọn công cụ Di chuyển & bấm chọn khung chữ nhật xoay để thấy khung chọn + nút xoay.
     e.command(Command::Tool(Tool::Move));
@@ -90,7 +129,7 @@ fn render_overlay(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
     e.mouse_up();
     let copy = e.toolbar().unwrap().buttons.iter().find(|(b, _)| *b == Button::Copy).unwrap().1;
     e.mouse_move(p(copy.left + 5.0, copy.top + 5.0), false);
-    let dim = render::dimmed(&bg, 50);
+    let dim = render::dimmed(&bg, 60);
     let mut frame = bg.clone();
     render::frame(&mut frame, &e, &bg, &dim, fonts);
     save_bgra_png(&mut frame, &format!("{prefix}.{suffix}.png"));
@@ -101,6 +140,7 @@ fn render_tabs(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
         theme,
         save_folder: "C:\\Users\\Ban\\Pictures\\Chup".into(),
         remember_selection: true,
+        ask_save_location: false,
         ..Settings::default()
     };
     let mut panel = Panel::new(true);
@@ -116,42 +156,135 @@ fn render_tabs(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
         save_bgra_png(&mut image, &format!("{prefix}.{suffix}.tab{i}.png"));
     }
 
-    // Thư viện ảnh với vài ảnh mẫu.
+    // Tab Công cụ chế độ dùng chung màu/độ dày (kèm bản dark teal để so sánh trực tiếp).
+    panel.tab = Tab::Tools;
+    panel.message.clear();
+    let shared_settings = Settings {
+        separate_tool_colors: false,
+        accent: if theme == Theme::Dark { (13, 148, 136) } else { DEFAULT_MAGENTA },
+        ..settings.clone()
+    };
+    let mut shared_img = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+    panel.render(&mut shared_img, &shared_settings, fonts, 1.0);
+    save_bgra_png(&mut shared_img, &format!("{prefix}.{suffix}.tab0.shared.png"));
+
+    // Thư viện ảnh & video: 2 thư mục tháng với định dạng tên img_/video_.
     let folder = std::env::temp_dir().join("chupnhanh-preview");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("2027-01")).unwrap();
-    for i in 0..10u8 {
-        let mut shot = Pixmap::new(640, if i % 3 == 0 { 640 } else { 360 }).unwrap();
-        shot.fill(tiny_skia::Color::from_rgba8(40 + i * 20, 110, 220 - i * 18, 255));
-        shot.save_png(folder.join(format!("2027-01/anh-chup_2027-01-01_15-0{i}-00.png"))).unwrap();
+    std::fs::create_dir_all(folder.join("2026-12")).unwrap();
+    for i in 0..4u8 {
+        let mut shot = Pixmap::new(640, if i % 2 == 0 { 640 } else { 360 }).unwrap();
+        shot.fill(tiny_skia::Color::from_rgba8(40 + i * 35, 110, 220 - i * 25, 255));
+        shot.save_png(folder.join(format!("2027-01/img_20270102_13545{i}.png"))).unwrap();
     }
-    let library = Settings { save_folder: folder.to_string_lossy().into_owned(), ..settings.clone() };
+    std::fs::write(folder.join("2027-01/video_20270102_135500.mp4"), vec![0u8; 420_000]).unwrap();
+    for i in 0..2u8 {
+        let mut shot = Pixmap::new(640, 360).unwrap();
+        shot.fill(tiny_skia::Color::from_rgba8(180 - i * 40, 80 + i * 40, 140, 255));
+        shot.save_png(folder.join(format!("2026-12/img_20261228_09300{i}.png"))).unwrap();
+    }
+    let mut library = Settings { save_folder: folder.to_string_lossy().into_owned(), ..settings.clone() };
     panel.tab = Tab::Library;
     panel.refresh_library(&library.save_folder);
-    let mut image = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
-    let shown = Settings { save_folder: "C:\\Users\\Ban\\Pictures\\Chup".into(), ..library };
-    panel.render(&mut image, &shown, fonts, 1.0);
-    save_bgra_png(&mut image, &format!("{prefix}.{suffix}.tab4.png"));
+    let mut folders_img = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+    let shown = Settings { save_folder: "C:\\Users\\Ban\\Pictures\\Chup".into(), ..library.clone() };
+    panel.render(&mut folders_img, &shown, fonts, 1.0);
+    save_bgra_png(&mut folders_img, &format!("{prefix}.{suffix}.tab4.folders.png"));
+
+    // Mở vào thư mục tháng đầu tiên (2027-01) để kiểm tra danh sách tệp kèm dung lượng.
+    panel.click(Some(Hit::LibraryFolder(0)), &mut library);
+    let mut files_img = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+    panel.render(&mut files_img, &shown, fonts, 1.0);
+    save_bgra_png(&mut files_img, &format!("{prefix}.{suffix}.tab4.files.png"));
+    panel.click(Some(Hit::LibraryBack), &mut library);
 
     panel.tab = Tab::General;
     panel.message.clear();
     panel.update = UpdateState::Available(ReleaseInfo {
-        version: "0.8.0".into(),
-        tag: "v0.8.0".into(),
-        download_url: "https://github.com/khoadev99/ChupNhanh/releases/download/v0.8.0/ChupNhanh.exe".into(),
-        html_url: "https://github.com/khoadev99/ChupNhanh/releases/tag/v0.8.0".into(),
+        version: "0.9.0".into(),
+        tag: "v0.9.0".into(),
+        download_url: "https://github.com/khoadev99/ChupNhanh/releases/download/v0.9.0/ChupNhanh.exe".into(),
+        html_url: "https://github.com/khoadev99/ChupNhanh/releases/tag/v0.9.0".into(),
     });
     let mut image = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
     panel.render(&mut image, &settings, fonts, 1.0);
     save_bgra_png(&mut image, &format!("{prefix}.{suffix}.tab3.available.png"));
 }
 
+fn render_toasts(prefix: &str, fonts: &Fonts) {
+    let mut thumb = Pixmap::new(320, 180).unwrap();
+    thumb.fill(paint::color(236, 240, 248, 255));
+    paint::fill_area(&mut thumb, Area { left: 0.0, top: 0.0, right: 320.0, bottom: 28.0 }, paint::color(38, 44, 58, 255));
+    paint::fill_area(&mut thumb, Area { left: 16.0, top: 44.0, right: 220.0, bottom: 64.0 }, paint::color(217, 22, 152, 220));
+    for i in 0..4 {
+        let y = 78.0 + i as f32 * 22.0;
+        paint::fill_area(&mut thumb, Area { left: 16.0, top: y, right: 290.0 - (i % 2) as f32 * 60.0, bottom: y + 10.0 }, paint::color(140, 152, 178, 255));
+    }
+
+    let cases = [
+        (
+            "toast.image.dark",
+            true,
+            DEFAULT_MAGENTA,
+            ToastKind::ImageCopied { width: 1280, height: 720, saved_path: None, size: None },
+            Some(ToastHit::Primary),
+            (32, 36, 48),
+        ),
+        (
+            "toast.image.light",
+            false,
+            DEFAULT_MAGENTA,
+            ToastKind::ImageSaved {
+                width: 1280,
+                height: 720,
+                path: PathBuf::from("img_20270102_135453.png"),
+                size: 245_760,
+            },
+            None,
+            (214, 220, 232),
+        ),
+        (
+            "toast.video.dark",
+            true,
+            (13, 148, 136),
+            ToastKind::VideoSaved {
+                width: 1920,
+                height: 1080,
+                duration_ms: 83_000,
+                path: PathBuf::from("video_20270102_140112.mp4"),
+                size: 4_820_000,
+            },
+            Some(ToastHit::Secondary),
+            (26, 32, 42),
+        ),
+    ];
+
+    for (name, dark, accent, kind, hover, backdrop) in cases {
+        let model = ToastModel {
+            kind,
+            thumb: Some(thumb.clone()),
+            dark,
+            accent,
+            hover,
+        };
+        let mut toast = Pixmap::new(OUTER_WIDTH as u32, OUTER_HEIGHT as u32).unwrap();
+        model.render(&mut toast, fonts, 1.0);
+        let mut sheet = Pixmap::new(OUTER_WIDTH as u32, OUTER_HEIGHT as u32).unwrap();
+        sheet.fill(paint::color(backdrop.0, backdrop.1, backdrop.2, 255));
+        sheet.draw_pixmap(0, 0, toast.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        save_bgra_png(&mut sheet, &format!("{prefix}.{name}.png"));
+    }
+}
+
 fn main() {
     let prefix = std::env::args().nth(1).unwrap();
     let fonts = Fonts { regular: font("DejaVuSans.ttf"), bold: font("DejaVuSans-Bold.ttf"), text: None };
     render_window_hover(&prefix, &fonts);
+    render_magnifier(&prefix, &fonts);
     render_overlay(&prefix, "light", Theme::Light, &fonts);
     render_overlay(&prefix, "dark", Theme::Dark, &fonts);
     render_tabs(&prefix, "light", Theme::Light, &fonts);
     render_tabs(&prefix, "dark", Theme::Dark, &fonts);
+    render_toasts(&prefix, &fonts);
 }

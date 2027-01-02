@@ -6,5 +6,8 @@ pub mod library;
 pub mod paint;
 pub mod panel;
 pub mod render;
+pub mod scroll;
 pub mod settings;
+pub mod toast;
 pub mod update;
+pub mod video;

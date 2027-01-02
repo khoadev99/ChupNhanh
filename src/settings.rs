@@ -2,7 +2,7 @@
 
 pub type Rgb = (u8, u8, u8);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Move,
     Pen,
@@ -55,8 +55,8 @@ impl Tool {
     pub fn styles(self) -> &'static [&'static str] {
         match self {
             Tool::Line => &["Liền", "Nét đứt"],
-            Tool::Arrow => &["Thon", "Đều", "Hai đầu", "Kích thước"],
-            Tool::Rectangle => &["Viền", "Bo góc", "Tô đặc"],
+            Tool::Arrow => &["Thon", "Đều", "Hai đầu", "Kích thước", "Kèm chữ"],
+            Tool::Rectangle => &["Viền", "Bo góc", "Tô đặc", "Kèm chữ"],
             Tool::Ellipse => &["Viền", "Tô đặc"],
             Tool::Marker => &["Nhạt", "Vừa", "Đậm"],
             Tool::Text => &["Không nền", "Có nền"],
@@ -74,9 +74,12 @@ pub enum Command {
     Undo,
     Redo,
     Tool(Tool),
+    Pin,
+    ScrollCapture,
+    RecordVideo,
 }
 
-pub const COMMAND_COUNT: usize = 4 + TOOL_COUNT;
+pub const COMMAND_COUNT: usize = 4 + TOOL_COUNT + 3;
 
 impl Command {
     pub fn all() -> [Command; COMMAND_COUNT] {
@@ -87,6 +90,9 @@ impl Command {
         for (i, tool) in Tool::ALL.into_iter().enumerate() {
             list[4 + i] = Command::Tool(tool);
         }
+        list[14] = Command::Pin;
+        list[15] = Command::ScrollCapture;
+        list[16] = Command::RecordVideo;
         list
     }
 
@@ -97,6 +103,9 @@ impl Command {
             Command::Undo => 2,
             Command::Redo => 3,
             Command::Tool(t) => 4 + t.index(),
+            Command::Pin => 14,
+            Command::ScrollCapture => 15,
+            Command::RecordVideo => 16,
         }
     }
 
@@ -107,6 +116,9 @@ impl Command {
             Command::Undo => "Hoàn tác",
             Command::Redo => "Làm lại",
             Command::Tool(t) => t.name(),
+            Command::Pin => "Ghim ảnh",
+            Command::ScrollCapture => "Chụp cuộn",
+            Command::RecordVideo => "Quay video",
         }
     }
 }
@@ -271,6 +283,51 @@ pub struct ToolSetting {
     pub style: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorEffects {
+    pub highlight: bool,
+    pub big_cursor: bool,
+    pub big_cursor_hand: bool,
+    /// Chỉ số màu con trỏ to (0..6): vàng, đen, hồng, xanh lá, xanh dương, trắng.
+    pub big_cursor_color: u8,
+    pub click_ring: bool,
+    pub mouse_hud: bool,
+    pub click_sound: bool,
+    pub magnifier: bool,
+}
+
+impl CursorEffects {
+    pub fn serialize(self) -> String {
+        let b = |v: bool| if v { '1' } else { '0' };
+        format!(
+            "{},{},{},{},{},{},{},{}",
+            b(self.highlight),
+            b(self.big_cursor),
+            b(self.big_cursor_hand),
+            self.big_cursor_color.min(5),
+            b(self.click_ring),
+            b(self.mouse_hud),
+            b(self.click_sound),
+            b(self.magnifier),
+        )
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut p = s.split(',');
+        let flag = |v: &str| v == "1" || v == "true";
+        Some(CursorEffects {
+            highlight: flag(p.next()?),
+            big_cursor: flag(p.next()?),
+            big_cursor_hand: flag(p.next()?),
+            big_cursor_color: p.next()?.parse::<u8>().ok()?.min(5),
+            click_ring: flag(p.next()?),
+            mouse_hud: flag(p.next()?),
+            click_sound: flag(p.next()?),
+            magnifier: flag(p.next()?),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Màu trên thanh công cụ, từ `PALETTE_MIN` đến `PALETTE_MAX` ô.
@@ -292,14 +349,20 @@ pub struct Settings {
     pub bindings: [Hotkey; COMMAND_COUNT],
     /// Rỗng: hỏi nơi lưu mỗi lần.
     pub save_folder: String,
+    pub ask_save_location: bool,
     pub save_on_copy: bool,
     pub auto_copy: bool,
     pub remember_selection: bool,
+    pub last_selection: Option<[f32; 4]>,
+    pub record_fps: u32,
+    pub record_system_audio: bool,
+    pub record_mic: bool,
+    pub cursor_effects: CursorEffects,
     pub update_repo: String,
 }
 
 pub const DEFAULT_MAGENTA: Rgb = (217, 22, 152); // #D91698 (4.65:1 với #FFFFFF)
-pub const SETTINGS_VERSION: u32 = 3;
+pub const SETTINGS_VERSION: u32 = 4;
 
 pub const PALETTE_MIN: usize = 2;
 pub const PALETTE_MAX: usize = 12;
@@ -342,6 +405,9 @@ impl Default for Settings {
         for (tool, key) in Tool::ALL.into_iter().zip("VPLAROMTNB".chars()) {
             bindings[Command::Tool(tool).index()] = Hotkey::new(0, key as u16);
         }
+        bindings[Command::Pin.index()] = Hotkey::new(CONTROL, 'P' as u16);
+        bindings[Command::ScrollCapture.index()] = Hotkey::new(CONTROL, 'D' as u16);
+        bindings[Command::RecordVideo.index()] = Hotkey::new(CONTROL, 'R' as u16);
         Settings {
             palette: DEFAULT_PALETTE.to_vec(),
             tools,
@@ -358,9 +424,15 @@ impl Default for Settings {
             capture_hotkeys: [Hotkey::WIN_SHIFT_S, Hotkey::new(0, VK_PRINT_SCREEN)],
             bindings,
             save_folder: String::new(),
+            ask_save_location: false,
             save_on_copy: false,
             auto_copy: true,
             remember_selection: false,
+            last_selection: None,
+            record_fps: 60,
+            record_system_audio: false,
+            record_mic: false,
+            cursor_effects: CursorEffects::default(),
             update_repo: crate::update::DEFAULT_UPDATE_REPO.to_string(),
         }
     }
@@ -381,6 +453,19 @@ fn parse_hex(s: &str) -> Option<Rgb> {
 fn parse_hotkey(s: &str) -> Option<Hotkey> {
     let (modifiers, key) = s.split_once(':')?;
     Some(Hotkey::new(modifiers.parse().ok()?, key.parse().ok()?))
+}
+
+fn parse_selection(s: &str) -> Option<[f32; 4]> {
+    let mut parts = s.split(',');
+    let l: f32 = parts.next()?.trim().parse().ok()?;
+    let t: f32 = parts.next()?.trim().parse().ok()?;
+    let r: f32 = parts.next()?.trim().parse().ok()?;
+    let b: f32 = parts.next()?.trim().parse().ok()?;
+    if [l, t, r, b].iter().all(|v| v.is_finite()) && r > l && b > t {
+        Some([l, t, r, b])
+    } else {
+        None
+    }
 }
 
 impl Settings {
@@ -438,9 +523,17 @@ impl Settings {
             put(format!("binding.{i}"), format!("{}:{}", h.modifiers, h.key));
         }
         put("save_folder".into(), self.save_folder.clone());
+        put("ask_save_location".into(), self.ask_save_location.to_string());
         put("save_on_copy".into(), self.save_on_copy.to_string());
         put("auto_copy".into(), self.auto_copy.to_string());
         put("remember_selection".into(), self.remember_selection.to_string());
+        if let Some([l, t, r, b]) = self.last_selection {
+            put("last_selection".into(), format!("{l:.0},{t:.0},{r:.0},{b:.0}"));
+        }
+        put("record_fps".into(), self.record_fps.to_string());
+        put("record_system_audio".into(), self.record_system_audio.to_string());
+        put("record_mic".into(), self.record_mic.to_string());
+        put("cursor_effects".into(), self.cursor_effects.serialize());
         put("update_repo".into(), self.update_repo.clone());
         out
     }
@@ -450,8 +543,8 @@ impl Settings {
         Self::parse_with_migration(text).0
     }
 
-    /// Phân tích cấu hình và tự nâng cấp `default_tool=Move` của các bản cũ (< v2) sang `Tool::Arrow`.
-    /// Trả về `(settings, migrated)`.
+    /// Phân tích cấu hình và tự nâng cấp `default_tool=Move` (< v2) sang `Tool::Arrow`,
+    /// `dim=50` (< v3) sang `DEFAULT_DIM`. Trả về `(settings, migrated)`.
     pub fn parse_with_migration(text: &str) -> (Settings, bool) {
         let mut s = Settings::default();
         let mut version = 0u32;
@@ -518,9 +611,21 @@ impl Settings {
                     }
                 }
                 "save_folder" => s.save_folder = value.to_string(),
+                "ask_save_location" => s.ask_save_location = value == "true",
                 "save_on_copy" => s.save_on_copy = value == "true",
                 "auto_copy" => s.auto_copy = value == "true",
                 "remember_selection" => s.remember_selection = value == "true",
+                "last_selection" => s.last_selection = parse_selection(value),
+                "record_fps" => {
+                    s.record_fps = if number == Some(30) { 30 } else { 60 };
+                }
+                "record_system_audio" => s.record_system_audio = value == "true",
+                "record_mic" => s.record_mic = value == "true",
+                "cursor_effects" => {
+                    if let Some(fx) = CursorEffects::parse(value) {
+                        s.cursor_effects = fx;
+                    }
+                }
                 "update_repo" => {
                     if let Some(repo) = crate::update::normalize_repo(value) {
                         s.update_repo = repo;
@@ -556,15 +661,31 @@ mod tests {
         let mut s = Settings {
             separate_tool_colors: false,
             save_folder: "D:\\Ảnh = chụp".into(),
+            ask_save_location: true,
             default_tool: Tool::Pen,
             auto_copy: false,
             remember_selection: true,
+            last_selection: Some([10.0, 20.0, 500.0, 300.0]),
+            record_fps: 30,
+            record_system_audio: true,
+            record_mic: true,
+            cursor_effects: CursorEffects {
+                highlight: true,
+                big_cursor: true,
+                big_cursor_hand: true,
+                big_cursor_color: 4,
+                click_ring: true,
+                mouse_hud: false,
+                click_sound: true,
+                magnifier: true,
+            },
             theme: Theme::Dark,
             ..Settings::default()
         };
         s.palette[7] = (1, 2, 3);
         s.palette.push((4, 5, 6));
-        s.tools[Tool::Arrow.index()].style = 3;
+        s.tools[Tool::Arrow.index()].style = 4;
+        s.tools[Tool::Rectangle.index()].style = 3;
         s.capture_hotkeys[1] = Hotkey::NONE;
         assert_eq!(Settings::parse(&s.serialize()), s);
     }
@@ -585,6 +706,11 @@ mod tests {
         assert_eq!(s.default_tool, Tool::Arrow);
         assert!(s.auto_copy);
         assert!(!s.remember_selection);
+        assert!(!s.ask_save_location);
+        assert_eq!(s.record_fps, 60);
+        assert_eq!(s.bindings[Command::Pin.index()], Hotkey::new(CONTROL, 'P' as u16));
+        assert_eq!(s.bindings[Command::ScrollCapture.index()], Hotkey::new(CONTROL, 'D' as u16));
+        assert_eq!(s.bindings[Command::RecordVideo.index()], Hotkey::new(CONTROL, 'R' as u16));
         assert!(!Theme::Light.is_dark(true));
         assert!(Theme::Dark.is_dark(false));
         assert!(Theme::System.is_dark(true));
@@ -601,9 +727,19 @@ mod tests {
     fn remember_selection_round_trip_and_arrow_styles() {
         assert!(!Settings::parse("dim=40\n").remember_selection);
         assert!(Settings::parse("remember_selection=true\n").remember_selection);
-        assert_eq!(Tool::Arrow.styles(), &["Thon", "Đều", "Hai đầu", "Kích thước"]);
-        let parsed = Settings::parse("tool.3=D91698,1,3\n");
+        assert_eq!(
+            Tool::Arrow.styles(),
+            &["Thon", "Đều", "Hai đầu", "Kích thước", "Kèm chữ"]
+        );
+        assert_eq!(
+            Tool::Rectangle.styles(),
+            &["Viền", "Bo góc", "Tô đặc", "Kèm chữ"]
+        );
+        // Tương thích ngược: style 3 của Arrow ở v3 vẫn là "Kích thước".
+        let parsed = Settings::parse("version=3\ntool.3=D91698,1,3\n");
         assert_eq!(parsed.tools[Tool::Arrow.index()].style, 3);
+        assert_eq!(parsed.bindings[Command::Pin.index()], Hotkey::new(CONTROL, 'P' as u16));
+        assert_eq!(parsed.record_fps, 60);
     }
 
     #[test]
@@ -617,11 +753,16 @@ mod tests {
 
     #[test]
     fn bad_values_keep_defaults() {
-        let s = Settings::parse("palette.99=000000\ntool.3=zz,9,9\ndim=abc\nfont=50\ntheme=invalid\nrác\n");
+        let s = Settings::parse(
+            "palette.99=000000\ntool.3=zz,9,9\ndim=abc\nfont=50\ntheme=invalid\nrecord_fps=144\nlast_selection=bad\ncursor_effects=x,y\nrác\n",
+        );
         assert_eq!(s.tools, Settings::default().tools);
         assert_eq!(s.dim, DEFAULT_DIM);
         assert_eq!(s.font, FONTS.len() - 1);
         assert_eq!(s.theme, Theme::System);
+        assert_eq!(s.record_fps, 60);
+        assert_eq!(s.last_selection, None);
+        assert_eq!(s.cursor_effects, CursorEffects::default());
     }
 
     #[test]

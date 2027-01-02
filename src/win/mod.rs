@@ -1,24 +1,31 @@
-//! Lớp Windows: biểu tượng khay, phím tắt, chụp màn hình, cửa sổ phủ, cài đặt, clipboard, lưu file.
+//! Lớp Windows: biểu tượng khay, phím tắt, điều phối module chụp/ghim/cuộn/quay, cài đặt, clipboard async, tự cập nhật.
+
+mod capture;
+mod pin;
+mod recorder;
+mod scroll_win;
+mod toast_win;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use ab_glyph::FontVec;
-use chupnhanh::library;
-use chupnhanh::editor::{Action, Area, Cursor, Editor, Key, Monitor, Point, TextKey};
+use chupnhanh::editor::{Area, Monitor, Point};
+use chupnhanh::library::{self, MediaKind};
 use chupnhanh::paint::{Fonts, circle, color, color_rgb, fill, fill_area};
 use chupnhanh::panel::{self, CaptureSupport, ColorTarget, Panel, Request, Slot, Tab};
 use chupnhanh::render;
 use chupnhanh::settings::*;
-use chupnhanh::settings::{VK_DELETE, VK_ESCAPE};
+use chupnhanh::settings::VK_ESCAPE;
 use chupnhanh::update::{self, CURRENT_VERSION, ReleaseInfo, UpdateState};
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -38,14 +45,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 /// Tiêu đề cửa sổ ẩn mang số phiên bản để bản mới nhận ra bản cũ đang chạy.
 const APP_TITLE: &str = concat!("Chụp Nhanh ", env!("CARGO_PKG_VERSION"));
 const MAIN_CLASS: &str = "ChupNhanhMain";
-const OVERLAY_CLASS: &str = "ChupNhanhOverlay";
 const SETTINGS_CLASS: &str = "ChupNhanhSettings";
-const MESSAGE_CAPTURE: u32 = WM_APP + 1;
+pub(crate) const MESSAGE_CAPTURE: u32 = WM_APP + 1;
 const MESSAGE_TRAY: u32 = WM_APP + 2;
 const MESSAGE_SETTINGS: u32 = WM_APP + 3;
 const MESSAGE_RECORD_HOTKEY: u32 = WM_APP + 4;
 const MESSAGE_UPDATE: u32 = WM_APP + 5;
+pub(crate) const MESSAGE_CLIPBOARD_READY: u32 = WM_APP + 6;
 const MESSAGE_MOUSE_LEFT: u32 = 0x02A3;
+const PBT_APMSUSPEND_CODE: usize = 0x0004;
 /// Phím ảo chưa gán để báo Windows rằng Win/Alt đã nằm trong tổ hợp, tránh bật Start Menu.
 const MASK_KEY: u16 = 0xE8;
 const COMMAND_CAPTURE: usize = 1;
@@ -53,21 +61,14 @@ const COMMAND_CAPTURE: usize = 1;
 const COMMAND_EXIT: usize = 2;
 const COMMAND_DELAYED: usize = 3;
 const COMMAND_SETTINGS: usize = 4;
+const COMMAND_CLOSE_PINS: usize = 5;
 const TIMER_CAPTURE: usize = 1;
+const HOTKEY_PAUSE_ID: i32 = 10;
 const CLIPBOARD_DIB: u32 = 8;
 const CLIPBOARD_UNICODE_TEXT: u32 = 13;
 const AUTOSTART_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const AUTOSTART_NAME: &str = "ChupNhanh";
 const PERSONALIZE_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-
-struct Session {
-    overlay: HWND,
-    editor: Editor,
-    background: Pixmap,
-    dim: Pixmap,
-    frame: Pixmap,
-    pending_surrogate: Option<u16>,
-}
 
 struct SettingsWindow {
     window: HWND,
@@ -77,11 +78,11 @@ struct SettingsWindow {
     icon: HICON,
 }
 
-struct App {
-    main: HWND,
-    fonts: RefCell<Fonts>,
+pub(crate) struct App {
+    pub(crate) main: HWND,
+    pub(crate) fonts: RefCell<Fonts>,
     loaded_text_font: Cell<Option<usize>>,
-    one_shot: bool,
+    pub(crate) one_shot: bool,
     taskbar_created: u32,
     tray_icon: Cell<HICON>,
 }
@@ -94,7 +95,21 @@ struct UpdateShared {
     open_url: Option<String>,
 }
 
+struct ClipboardJob {
+    seq: u64,
+    image: Pixmap,
+}
+
+struct ClipboardChannel {
+    queue: Mutex<Option<ClipboardJob>>,
+    cv: Condvar,
+    last_result: Mutex<(u64, bool)>,
+    main_addr: AtomicU64,
+}
+
 static UPDATE: OnceLock<Mutex<UpdateShared>> = OnceLock::new();
+static CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
+static CLIPBOARD_CHAN: OnceLock<ClipboardChannel> = OnceLock::new();
 
 fn update_shared() -> &'static Mutex<UpdateShared> {
     UPDATE.get_or_init(|| {
@@ -108,50 +123,214 @@ fn update_shared() -> &'static Mutex<UpdateShared> {
     })
 }
 
+fn clipboard_channel() -> &'static ClipboardChannel {
+    CLIPBOARD_CHAN.get_or_init(|| {
+        let chan = ClipboardChannel {
+            queue: Mutex::new(None),
+            cv: Condvar::new(),
+            last_result: Mutex::new((0, true)),
+            main_addr: AtomicU64::new(0),
+        };
+        std::thread::spawn(clipboard_worker_loop);
+        chan
+    })
+}
+
+fn clipboard_worker_loop() {
+    let chan = clipboard_channel();
+    loop {
+        let mut job = {
+            let Ok(mut guard) = chan.queue.lock() else { return };
+            while guard.is_none() {
+                guard = match chan.cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            guard.take().unwrap()
+        };
+
+        // Gom các thao tác sửa liên tiếp trong 100ms để không nghẽn luồng giao diện và clipboard.
+        loop {
+            let Ok(guard) = chan.queue.lock() else { return };
+            let (mut next, timeout) = match chan.cv.wait_timeout(guard, std::time::Duration::from_millis(100)) {
+                Ok(res) => res,
+                Err(_) => return,
+            };
+            if let Some(newer) = next.take() {
+                job = newer;
+                continue;
+            }
+            if timeout.timed_out() {
+                break;
+            }
+        }
+
+        if CLIPBOARD_GEN.load(Ordering::Acquire) != job.seq {
+            continue;
+        }
+        let owner = chan.main_addr.load(Ordering::Acquire) as usize as HWND;
+        let ok = unsafe { copy_to_clipboard_with_retries(owner, &job.image, 3, 15) };
+        if let Ok(mut res) = chan.last_result.lock() {
+            *res = (job.seq, ok);
+        }
+        if !owner.is_null() {
+            unsafe { PostMessageW(owner, MESSAGE_CLIPBOARD_READY, 0, 0) };
+        }
+    }
+}
+
+pub(crate) fn schedule_auto_copy(owner: HWND, image: Pixmap) {
+    let seq = CLIPBOARD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let chan = clipboard_channel();
+    chan.main_addr.store(owner as usize as u64, Ordering::Release);
+    if let Ok(mut q) = chan.queue.lock() {
+        *q = Some(ClipboardJob { seq, image });
+        chan.cv.notify_one();
+    }
+}
+
+pub(crate) fn cancel_pending_auto_copy() {
+    CLIPBOARD_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Some(chan) = CLIPBOARD_CHAN.get()
+        && let Ok(mut q) = chan.queue.lock()
+    {
+        *q = None;
+    }
+}
+
+/// Trả về `true` nếu tác vụ `auto_copy` mới nhất đã ghi clipboard thành công.
+pub(crate) fn auto_copy_done() -> bool {
+    let seq = CLIPBOARD_GEN.load(Ordering::Acquire);
+    if seq == 0 {
+        return false;
+    }
+    CLIPBOARD_CHAN
+        .get()
+        .and_then(|c| c.last_result.lock().ok().map(|r| *r == (seq, true)))
+        .unwrap_or(false)
+}
+
 thread_local! {
-    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
     static PREFERENCES: RefCell<Option<SettingsWindow>> = const { RefCell::new(None) };
-    static SETTINGS: RefCell<Settings> = RefCell::new(Settings::default());
+    pub(crate) static SETTINGS: RefCell<Settings> = RefCell::new(Settings::default());
     static HOTKEYS_ON: Cell<bool> = const { Cell::new(false) };
+    static PAUSE_HOTKEY_ON: Cell<bool> = const { Cell::new(false) };
     static APP: OnceCell<App> = const { OnceCell::new() };
     static KEYBOARD_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
     static HOOK_HOTKEYS: Cell<[Hotkey; 2]> = const { Cell::new([Hotkey::NONE; 2]) };
     static HOOK_RECORD_WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     /// (vk, modifiers) của phím vừa nuốt để chặn lặp phím và nuốt luôn KEYUP tương ứng.
     static HOOK_SWALLOWED: Cell<(u16, u8)> = const { Cell::new((0, 0)) };
-    static LAST_SELECTION: Cell<Option<Area>> = const { Cell::new(None) };
+    pub(crate) static LAST_SELECTION: Cell<Option<Area>> = const { Cell::new(None) };
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn from_wide(units: &[u16]) -> String {
+pub(crate) fn from_wide(units: &[u16]) -> String {
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
 }
 
-fn with_app<R>(f: impl FnOnce(&App) -> R) -> Option<R> {
+pub(crate) fn with_app<R>(f: impl FnOnce(&App) -> R) -> Option<R> {
     APP.with(|a| a.get().map(f))
 }
 
 /// Không được giữ mượn này khi gọi API có thể bơm thông điệp ngược vào cửa sổ.
-fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
-    SESSION.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
-}
-
-/// Cùng quy tắc như `with_session`.
 fn with_preferences<R>(f: impl FnOnce(&mut SettingsWindow) -> R) -> Option<R> {
     PREFERENCES.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
 }
 
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     SETTINGS.with(|s| s.borrow().clone())
 }
 
-fn message_box(owner: HWND, text: &str) {
+pub(crate) fn message_box(owner: HWND, text: &str) {
     unsafe {
         MessageBoxW(owner, wide(text).as_ptr(), wide("Chụp Nhanh").as_ptr(), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+    }
+}
+
+pub(crate) fn redraw(window: HWND) {
+    unsafe { InvalidateRect(window, null(), 0) };
+}
+
+pub(crate) fn point_from(lparam: LPARAM) -> Point {
+    Point { x: (lparam & 0xFFFF) as u16 as i16 as f32, y: ((lparam >> 16) & 0xFFFF) as u16 as i16 as f32 }
+}
+
+pub(crate) fn pressed(key: u16) -> bool {
+    unsafe { GetKeyState(key as i32) < 0 }
+}
+
+/// Tổ hợp phím đang bấm. Bộ gõ kiểu IME báo VK_PROCESSKEY, khi đó suy lại từ mã quét.
+pub(crate) fn current_hotkey(wparam: WPARAM, lparam: LPARAM) -> Hotkey {
+    let mut key = wparam as u16;
+    if key == VK_PROCESSKEY {
+        let scan = ((lparam >> 16) & 0xFF) as u32;
+        key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK) } as u16;
+    }
+    let modifiers = [
+        (pressed(VK_CONTROL), CONTROL),
+        (pressed(VK_SHIFT), SHIFT),
+        (pressed(VK_MENU), ALT),
+        (pressed(VK_LWIN) || pressed(VK_RWIN), WINDOWS),
+    ]
+    .into_iter()
+    .filter(|(down, _)| *down)
+    .fold(0, |all, (_, bit)| all | bit);
+    Hotkey::new(modifiers, key)
+}
+
+pub(crate) fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    let mut info: BITMAPINFO = unsafe { zeroed() };
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info
+}
+
+pub(crate) unsafe fn blit(dc: HDC, frame: &Pixmap) {
+    let (width, height) = (frame.width() as i32, frame.height() as i32);
+    let info = bitmap_info(width, -height);
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            0,
+            0,
+            width as u32,
+            height as u32,
+            0,
+            0,
+            0,
+            height as u32,
+            frame.data().as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+    }
+}
+
+pub(crate) unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    rect: *mut RECT,
+    list: LPARAM,
+) -> windows_sys::core::BOOL {
+    unsafe {
+        let list = &mut *(list as *mut Vec<Monitor>);
+        let (mut x, mut y) = (96u32, 96u32);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        let r = *rect;
+        list.push(Monitor {
+            area: Area { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 },
+            scale: x as f32 / 96.0,
+        });
+        1
     }
 }
 
@@ -164,7 +343,7 @@ fn load_font(names: &[&str]) -> Option<FontVec> {
 }
 
 /// Chỉ đọc file font từ đĩa khi người dùng đổi font trong Cài đặt.
-fn ensure_text_font(font: usize) {
+pub(crate) fn ensure_text_font(font: usize) {
     with_app(|a| {
         if a.loaded_text_font.get() != Some(font) {
             a.fonts.borrow_mut().text = load_font(&[FONTS[font].1]);
@@ -173,10 +352,26 @@ fn ensure_text_font(font: usize) {
     });
 }
 
+pub(crate) fn load_fonts_copy(text_font_idx: usize) -> Option<Fonts> {
+    let regular = load_font(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"])?;
+    let bold = load_font(&["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf", "segoeui.ttf", "arial.ttf"])?;
+    let text = FONTS.get(text_font_idx).and_then(|f| load_font(&[f.1]));
+    Some(Fonts { regular, bold, text })
+}
+
 // ---------- Cấu hình ----------
 
+pub(crate) fn is_portable_mode() -> bool {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("settings.txt").exists() || dir.join("portable.txt").exists();
+    }
+    false
+}
+
 /// Chế độ portable: nếu cạnh file exe có `settings.txt` hoặc `portable.txt` thì dùng luôn file tại chỗ.
-fn settings_path() -> Option<PathBuf> {
+pub(crate) fn settings_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -191,6 +386,9 @@ fn settings_path() -> Option<PathBuf> {
 fn load_settings() {
     if let Some(text) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
         let (parsed, migrated) = Settings::parse_with_migration(&text);
+        if let Some([left, top, right, bottom]) = parsed.last_selection {
+            LAST_SELECTION.set(Some(Area { left, top, right, bottom }));
+        }
         SETTINGS.with(|s| *s.borrow_mut() = parsed);
         if migrated {
             let _ = save_settings();
@@ -198,15 +396,27 @@ fn load_settings() {
     }
 }
 
-fn save_settings() -> Result<(), String> {
+pub(crate) fn save_settings() -> Result<(), String> {
     let path = settings_path().ok_or("Không tìm thấy thư mục AppData")?;
+    let map_write_err = |e: std::io::Error| {
+        if is_portable_mode()
+            && matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+        {
+            format!(
+                "Thư mục Portable đang chỉ đọc (không ghi được {}). Hãy chuyển app sang thư mục có quyền ghi.",
+                path.display()
+            )
+        } else {
+            e.to_string()
+        }
+    };
     if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(folder).map_err(map_write_err)?;
     }
     // Ghi ra file tạm rồi đổi tên, để mất điện giữa chừng không làm hỏng cấu hình.
     let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, settings().serialize()).map_err(|e| e.to_string())?;
-    std::fs::rename(&temporary, &path).map_err(|e| e.to_string())
+    std::fs::write(&temporary, settings().serialize()).map_err(map_write_err)?;
+    std::fs::rename(&temporary, &path).map_err(map_write_err)
 }
 
 // ---------- Phím tắt toàn hệ thống ----------
@@ -226,6 +436,18 @@ fn register(id: i32, hotkey: Hotkey) -> bool {
 fn unregister(id: i32) {
     if let Some(main) = with_app(|a| a.main) {
         unsafe { UnregisterHotKey(main, id) };
+    }
+}
+
+pub(crate) fn register_pause_hotkey(on: bool) {
+    if on {
+        if !PAUSE_HOTKEY_ON.get() {
+            let ok = register(HOTKEY_PAUSE_ID, Hotkey::new(ALT, 'P' as u16));
+            PAUSE_HOTKEY_ON.set(ok);
+        }
+    } else if PAUSE_HOTKEY_ON.get() {
+        unregister(HOTKEY_PAUSE_ID);
+        PAUSE_HOTKEY_ON.set(false);
     }
 }
 
@@ -412,10 +634,17 @@ pub fn run() {
 
         // Chỉ chạy một bản. Mở lại (hoặc bấm biểu tượng trên taskbar) sẽ mở bảng Cài đặt.
         CreateMutexW(null(), 0, wide("Local\\ChupNhanhMutex").as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS && !replace_old_version(one_shot, updated) {
-            return;
+        let mut replaced_old = false;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !replace_old_version(one_shot, updated) {
+                return;
+            }
+            replaced_old = true;
         }
         cleanup_old_exe();
+        if updated || replaced_old {
+            sync_autostart_path();
+        }
 
         let regular = load_font(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]);
         let bold = load_font(&["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf", "segoeui.ttf", "arial.ttf"]);
@@ -426,10 +655,14 @@ pub fn run() {
         load_settings();
 
         let instance = GetModuleHandleW(null());
-        register_class(instance, MAIN_CLASS, 0, main_procedure, null_mut(), null_mut());
-        register_class(instance, OVERLAY_CLASS, CS_DBLCLKS, overlay_procedure, null_mut(), null_mut());
+        register_window_class(instance, MAIN_CLASS, 0, main_procedure, null_mut(), null_mut());
+        capture::register_class(instance);
+        pin::register_class(instance);
+        scroll_win::register_class(instance);
+        recorder::register_class(instance);
+        toast_win::register_class(instance);
         let arrow = LoadCursorW(null_mut(), IDC_ARROW);
-        register_class(instance, SETTINGS_CLASS, 0, settings_procedure, arrow, make_icon(settings().accent));
+        register_window_class(instance, SETTINGS_CLASS, 0, settings_procedure, arrow, make_icon(settings().accent));
         let main = CreateWindowExW(
             0,
             wide(MAIN_CLASS).as_ptr(),
@@ -479,7 +712,7 @@ pub fn run() {
     }
 }
 
-fn exe_with_suffix(exe: &std::path::Path, suffix: &str) -> PathBuf {
+fn exe_with_suffix(exe: &Path, suffix: &str) -> PathBuf {
     let mut name = exe.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
@@ -535,7 +768,7 @@ unsafe fn replace_old_version(capture: bool, updated: bool) -> bool {
     }
 }
 
-unsafe fn register_class(
+pub(crate) unsafe fn register_window_class(
     instance: HINSTANCE,
     name: &str,
     style: u32,
@@ -560,7 +793,7 @@ unsafe fn register_class(
 
 // ---------- Giao diện sáng / tối của Windows ----------
 
-fn system_dark_mode() -> bool {
+pub(crate) fn system_dark_mode() -> bool {
     let mut value: u32 = 1;
     let mut size = size_of::<u32>() as u32;
     let status = unsafe {
@@ -577,7 +810,7 @@ fn system_dark_mode() -> bool {
     status == ERROR_SUCCESS && value == 0
 }
 
-unsafe fn apply_window_theme(window: HWND, dark: bool) {
+unsafe fn apply_window_theme(window: HWND, dark: bool, accent: Rgb) {
     let use_dark: i32 = if dark { 1 } else { 0 };
     unsafe {
         // 20: DWMWA_USE_IMMUTABLE_DARK_MODE (Windows 10 20H1+ / 11); 19: bản cũ hơn.
@@ -586,7 +819,7 @@ unsafe fn apply_window_theme(window: HWND, dark: bool) {
             DwmSetWindowAttribute(window, 19, (&use_dark as *const i32).cast(), size_of::<i32>() as u32);
         }
         // 35: DWMWA_CAPTION_COLOR (Windows 11) — đồng bộ màu thanh tiêu đề với nền cửa sổ.
-        let bg = panel::window_bg(dark);
+        let bg = panel::window_bg(dark, accent);
         let caption_color: u32 = bg.0 as u32 | (bg.1 as u32) << 8 | (bg.2 as u32) << 16;
         DwmSetWindowAttribute(window, 35, (&caption_color as *const u32).cast(), size_of::<u32>() as u32);
     }
@@ -594,12 +827,11 @@ unsafe fn apply_window_theme(window: HWND, dark: bool) {
 
 // ---------- Biểu tượng khay ----------
 
-unsafe fn make_icon(accent: Rgb) -> HICON {
+pub(crate) unsafe fn make_icon(accent: Rgb) -> HICON {
     let mut p = Pixmap::new(32, 32).expect("icon");
     let squircle = render::rounded(Area { left: 1.0, top: 1.0, right: 31.0, bottom: 31.0 }, 8.0);
     fill(&mut p, squircle, color_rgb(accent, 255));
     let white = color(255, 255, 255, 255);
-    // Khung ngắm bốn góc.
     for (x, y, dx, dy) in [(8.0, 8.0, 1.0, 1.0), (24.0, 8.0, -1.0, 1.0), (8.0, 24.0, 1.0, -1.0), (24.0, 24.0, -1.0, -1.0)] {
         fill_area(&mut p, Area::from_points(Point { x, y }, Point { x: x + 6.0 * dx, y: y + 2.2 * dy }), white);
         fill_area(&mut p, Area::from_points(Point { x, y }, Point { x: x + 2.2 * dx, y: y + 6.0 * dy }), white);
@@ -639,7 +871,7 @@ fn update_tray_icon() {
     }
 }
 
-fn copy_into(target: &mut [u16], text: &str) {
+pub(crate) fn copy_into(target: &mut [u16], text: &str) {
     let mut units: Vec<u16> = text.encode_utf16().take(target.len() - 1).collect();
     units.push(0);
     target[..units.len()].copy_from_slice(&units);
@@ -681,14 +913,10 @@ fn add_tray_icon(hotkeys: Option<String>) {
     }
 }
 
-fn notify(title: &str, text: &str) {
-    let Some(main) = with_app(|a| a.main) else { return };
+pub(crate) fn reveal_in_explorer(path: &Path) {
+    let args = format!("/select,\"{}\"", path.display());
     unsafe {
-        let mut data = tray_data(main);
-        data.uFlags = NIF_INFO;
-        copy_into(&mut data.szInfoTitle, title);
-        copy_into(&mut data.szInfo, text);
-        Shell_NotifyIconW(NIM_MODIFY, &data);
+        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), wide(&args).as_ptr(), null(), SW_SHOWNORMAL);
     }
 }
 
@@ -697,6 +925,10 @@ unsafe fn show_tray_menu(main: HWND) {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, COMMAND_CAPTURE, wide("Chụp màn hình").as_ptr());
         AppendMenuW(menu, MF_STRING, COMMAND_DELAYED, wide("Chụp sau 3 giây").as_ptr());
+        let pins = pin::count();
+        if pins > 0 {
+            AppendMenuW(menu, MF_STRING, COMMAND_CLOSE_PINS, wide(&format!("Đóng tất cả ảnh ghim ({pins})")).as_ptr());
+        }
         AppendMenuW(menu, MF_STRING, COMMAND_SETTINGS, wide("Cài đặt…").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, COMMAND_EXIT, wide("Thoát").as_ptr());
@@ -710,21 +942,47 @@ unsafe fn show_tray_menu(main: HWND) {
     }
 }
 
+fn route_capture_hotkey() {
+    if scroll_win::is_active() {
+        scroll_win::finish_and_copy();
+    } else if recorder::is_active() {
+        recorder::stop();
+    } else {
+        capture::start_capture();
+    }
+}
+
 unsafe extern "system" fn main_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match message {
-            WM_HOTKEY | MESSAGE_CAPTURE => start_capture(),
+            WM_HOTKEY if wparam as i32 == HOTKEY_PAUSE_ID => recorder::toggle_pause(),
+            WM_HOTKEY | MESSAGE_CAPTURE => route_capture_hotkey(),
+            WM_POWERBROADCAST if wparam == PBT_APMSUSPEND_CODE => {
+                if recorder::is_active() {
+                    recorder::stop();
+                }
+            }
+            MESSAGE_CLIPBOARD_READY => {
+                let (seq, ok) = clipboard_channel()
+                    .last_result
+                    .lock()
+                    .map(|r| *r)
+                    .unwrap_or((0, true));
+                if seq == CLIPBOARD_GEN.load(Ordering::Acquire) && !ok {
+                    capture::on_clipboard_failed();
+                }
+            }
             MESSAGE_SETTINGS => open_settings(),
             MESSAGE_UPDATE => handle_update_message(window),
             WM_TIMER if wparam == TIMER_CAPTURE => {
                 KillTimer(window, TIMER_CAPTURE);
-                start_capture();
+                route_capture_hotkey();
             }
             MESSAGE_TRAY => match lparam as u32 {
                 // Bấm chuột trái vào biểu tượng khay/taskbar để mở bảng cài đặt.
                 WM_LBUTTONUP => {
-                    if with_session(|_| ()).is_some() {
-                        end_session();
+                    if capture::is_active() {
+                        capture::end_session();
                     }
                     open_settings();
                 }
@@ -738,11 +996,20 @@ unsafe extern "system" fn main_procedure(window: HWND, message: u32, wparam: WPA
                 COMMAND_DELAYED => {
                     SetTimer(window, TIMER_CAPTURE, 3000, None);
                 }
+                COMMAND_CLOSE_PINS => pin::close_all(),
                 COMMAND_SETTINGS => open_settings(),
                 COMMAND_EXIT => {
                     HOOK_RECORD_WINDOW.set(null_mut());
+                    register_pause_hotkey(false);
                     set_hotkeys(false);
                     uninstall_keyboard_hook();
+                    scroll_win::cancel();
+                    if recorder::is_active() {
+                        recorder::stop();
+                    }
+                    toast_win::close();
+                    pin::close_all();
+                    capture::end_session();
                     if let Some(pref_win) = with_preferences(|p| p.window) {
                         DestroyWindow(pref_win);
                     }
@@ -768,472 +1035,9 @@ unsafe extern "system" fn main_procedure(window: HWND, message: u32, wparam: WPA
     }
 }
 
-// ---------- Chụp màn hình ----------
+// ---------- Tên file và lưu nhanh ----------
 
-unsafe extern "system" fn collect_monitor(monitor: HMONITOR, _: HDC, rect: *mut RECT, list: LPARAM) -> windows_sys::core::BOOL {
-    unsafe {
-        let list = &mut *(list as *mut Vec<Monitor>);
-        let (mut x, mut y) = (96u32, 96u32);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-        let r = *rect;
-        list.push(Monitor {
-            area: Area { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 },
-            scale: x as f32 / 96.0,
-        });
-        1
-    }
-}
-
-unsafe fn grab_screen(left: i32, top: i32, width: i32, height: i32) -> Option<Pixmap> {
-    unsafe {
-        let mut pixmap = Pixmap::new(width as u32, height as u32)?;
-        let screen = GetDC(null_mut());
-        let memory = CreateCompatibleDC(screen);
-        let info = bitmap_info(width, -height);
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        let bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        let mut ok = false;
-        if !bitmap.is_null() && !bits.is_null() {
-            let previous = SelectObject(memory, bitmap);
-            ok = BitBlt(memory, 0, 0, width, height, screen, left, top, SRCCOPY | CAPTUREBLT) != 0;
-            if ok {
-                GdiFlush();
-                let data = pixmap.data_mut();
-                std::ptr::copy_nonoverlapping(bits as *const u8, data.as_mut_ptr(), data.len());
-                for px in data.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
-            }
-            SelectObject(memory, previous);
-        }
-        DeleteObject(bitmap);
-        DeleteDC(memory);
-        ReleaseDC(null_mut(), screen);
-        ok.then_some(pixmap)
-    }
-}
-
-fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
-    let mut info: BITMAPINFO = unsafe { zeroed() };
-    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info
-}
-
-unsafe fn blit(dc: HDC, frame: &Pixmap) {
-    let (width, height) = (frame.width() as i32, frame.height() as i32);
-    let info = bitmap_info(width, -height);
-    unsafe {
-        SetDIBitsToDevice(
-            dc,
-            0,
-            0,
-            width as u32,
-            height as u32,
-            0,
-            0,
-            0,
-            height as u32,
-            frame.data().as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-        );
-    }
-}
-
-struct WindowCollect {
-    left: i32,
-    top: i32,
-    width: f32,
-    height: f32,
-    shell: HWND,
-    desktop: HWND,
-    list: Vec<Area>,
-}
-
-unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
-    unsafe {
-        let ctx = &mut *(lparam as *mut WindowCollect);
-        if hwnd == ctx.shell || hwnd == ctx.desktop || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-            return 1;
-        }
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
-            return 1;
-        }
-        let mut cloaked: u32 = 0;
-        let hr_cloak = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED as u32,
-            (&mut cloaked as *mut u32).cast(),
-            size_of::<u32>() as u32,
-        );
-        if hr_cloak == 0 && cloaked != 0 {
-            return 1;
-        }
-        let mut rect: RECT = zeroed();
-        let hr_bounds = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            (&mut rect as *mut RECT).cast(),
-            size_of::<RECT>() as u32,
-        );
-        if hr_bounds != 0 && GetWindowRect(hwnd, &mut rect) == 0 {
-            return 1;
-        }
-        let raw = Area {
-            left: (rect.left - ctx.left) as f32,
-            top: (rect.top - ctx.top) as f32,
-            right: (rect.right - ctx.left) as f32,
-            bottom: (rect.bottom - ctx.top) as f32,
-        };
-        let bounds = Area { left: 0.0, top: 0.0, right: ctx.width, bottom: ctx.height };
-        let clamped = raw.clamped_to(bounds);
-        if clamped.width() >= 40.0 && clamped.height() >= 40.0 {
-            ctx.list.push(clamped);
-        }
-        1
-    }
-}
-
-fn collect_visible_windows(left: i32, top: i32, width: f32, height: f32) -> Vec<Area> {
-    let mut ctx = unsafe {
-        WindowCollect {
-            left,
-            top,
-            width,
-            height,
-            shell: GetShellWindow(),
-            desktop: GetDesktopWindow(),
-            list: Vec::new(),
-        }
-    };
-    unsafe {
-        EnumWindows(Some(collect_window), &mut ctx as *mut _ as LPARAM);
-    }
-    ctx.list
-}
-
-fn start_capture() {
-    // Đang chụp rồi thì chỉ đưa cửa sổ phủ lên trước.
-    if let Some(overlay) = with_session(|s| s.overlay) {
-        unsafe { SetForegroundWindow(overlay) };
-        return;
-    }
-    unsafe {
-        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        let Some(background) = grab_screen(left, top, width, height) else {
-            message_box(null_mut(), "Không chụp được màn hình.");
-            end_session();
-            return;
-        };
-        let Some(frame) = Pixmap::new(width as u32, height as u32) else {
-            message_box(null_mut(), "Không đủ bộ nhớ để mở màn hình chụp.");
-            return;
-        };
-
-        // Thu thập danh sách cửa sổ TRƯỚC khi tạo overlay để chính overlay không chắn Z-order.
-        let windows = collect_visible_windows(left, top, width as f32, height as f32);
-
-        let mut monitors: Vec<Monitor> = Vec::new();
-        EnumDisplayMonitors(null_mut(), null(), Some(collect_monitor), &mut monitors as *mut _ as LPARAM);
-        for m in &mut monitors {
-            m.area.left -= left as f32;
-            m.area.right -= left as f32;
-            m.area.top -= top as f32;
-            m.area.bottom -= top as f32;
-        }
-
-        let overlay = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            wide(OVERLAY_CLASS).as_ptr(),
-            wide("Chụp Nhanh").as_ptr(),
-            WS_POPUP,
-            left,
-            top,
-            width,
-            height,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if overlay.is_null() {
-            message_box(null_mut(), "Không tạo được cửa sổ phủ.");
-            end_session();
-            return;
-        }
-        let settings = settings();
-        ensure_text_font(settings.font);
-        let remember = settings.remember_selection;
-        let mut editor = Editor::with_settings(width as f32, height as f32, monitors, settings);
-        editor.windows = windows;
-        editor.system_dark = system_dark_mode();
-        if remember
-            && let Some(prev) = LAST_SELECTION.get()
-        {
-            editor.set_initial_selection(prev);
-        }
-        let session = Session {
-            overlay,
-            dim: render::dimmed(&background, editor.settings.dim),
-            editor,
-            frame,
-            background,
-            pending_surrogate: None,
-        };
-        SESSION.with(|s| *s.borrow_mut() = Some(session));
-        ShowWindow(overlay, SW_SHOW);
-        SetForegroundWindow(overlay);
-        SetFocus(overlay);
-    }
-}
-
-fn end_session() {
-    let session = SESSION.with(|s| s.borrow_mut().take());
-    if let Some(session) = session {
-        if let Some(sel) = session.editor.selection
-            && sel.width() >= 10.0
-            && sel.height() >= 10.0
-        {
-            LAST_SELECTION.set(Some(sel));
-        }
-        unsafe { DestroyWindow(session.overlay) };
-    }
-    if with_app(|a| a.one_shot) == Some(true) {
-        unsafe { PostQuitMessage(0) };
-    }
-}
-
-// ---------- Cửa sổ phủ ----------
-
-fn point_from(lparam: LPARAM) -> Point {
-    Point { x: (lparam & 0xFFFF) as u16 as i16 as f32, y: ((lparam >> 16) & 0xFFFF) as u16 as i16 as f32 }
-}
-
-fn pressed(key: u16) -> bool {
-    unsafe { GetKeyState(key as i32) < 0 }
-}
-
-/// Tổ hợp phím đang bấm. Bộ gõ kiểu IME báo VK_PROCESSKEY, khi đó suy lại từ mã quét.
-fn current_hotkey(wparam: WPARAM, lparam: LPARAM) -> Hotkey {
-    let mut key = wparam as u16;
-    if key == VK_PROCESSKEY {
-        let scan = ((lparam >> 16) & 0xFF) as u32;
-        key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK) } as u16;
-    }
-    let modifiers = [
-        (pressed(VK_CONTROL), CONTROL),
-        (pressed(VK_SHIFT), SHIFT),
-        (pressed(VK_MENU), ALT),
-        (pressed(VK_LWIN) || pressed(VK_RWIN), WINDOWS),
-    ]
-    .into_iter()
-    .filter(|(down, _)| *down)
-    .fold(0, |all, (_, bit)| all | bit);
-    Hotkey::new(modifiers, key)
-}
-
-unsafe fn paint_overlay(window: HWND) {
-    unsafe {
-        let mut paint_struct: PAINTSTRUCT = zeroed();
-        let dc = BeginPaint(window, &mut paint_struct);
-        with_session(|s| {
-            with_app(|app| {
-                render::frame(&mut s.frame, &s.editor, &s.background, &s.dim, &app.fonts.borrow());
-            });
-            blit(dc, &s.frame);
-        });
-        EndPaint(window, &paint_struct);
-    }
-}
-
-fn update_cursor(window: HWND) -> bool {
-    unsafe {
-        let mut at: POINT = zeroed();
-        GetCursorPos(&mut at);
-        ScreenToClient(window, &mut at);
-        let Some(cursor) = with_session(|s| s.editor.cursor(Point { x: at.x as f32, y: at.y as f32 })) else {
-            return false;
-        };
-        let id = match cursor {
-            Cursor::Arrow => IDC_ARROW,
-            Cursor::Cross => IDC_CROSS,
-            Cursor::Move => IDC_SIZEALL,
-            Cursor::Text => IDC_IBEAM,
-            Cursor::Hand => IDC_HAND,
-            Cursor::ResizeHorizontal => IDC_SIZEWE,
-            Cursor::ResizeVertical => IDC_SIZENS,
-            Cursor::ResizeDownRight => IDC_SIZENWSE,
-            Cursor::ResizeDownLeft => IDC_SIZENESW,
-        };
-        SetCursor(LoadCursorW(null_mut(), id));
-        true
-    }
-}
-
-/// Trả về false nếu phím này không phải của mình.
-fn key_down(window: HWND, hotkey: Hotkey) -> bool {
-    let typing = with_session(|s| s.editor.typing.is_some()) == Some(true);
-    if typing && (hotkey.modifiers & ALT == 0) {
-        let text_key = match hotkey.key {
-            VK_LEFT => Some(TextKey::Left),
-            VK_RIGHT => Some(TextKey::Right),
-            VK_HOME => Some(TextKey::Home),
-            VK_END => Some(TextKey::End),
-            VK_DELETE => Some(TextKey::Delete),
-            _ => None,
-        };
-        if let Some(tk) = text_key {
-            let shift = (hotkey.modifiers & SHIFT) != 0;
-            let ctrl = (hotkey.modifiers & CONTROL) != 0;
-            if let Some(action) = with_session(|s| s.editor.text_key(tk, shift, ctrl)) {
-                perform(window, action);
-            }
-            return true;
-        }
-    }
-    let fixed = match (hotkey.modifiers, hotkey.key) {
-        (_, VK_ESCAPE) => Some(Key::Escape),
-        (m, VK_ENTER) if m & CONTROL != 0 => Some(Key::CopyNow),
-        // Shift+Enter khi đang gõ chữ: để WM_CHAR thêm dòng mới.
-        (m, VK_ENTER) if typing && m & SHIFT != 0 => return true,
-        (_, VK_ENTER) => Some(Key::Enter),
-        (CONTROL, k) if k == 'A' as u16 => Some(Key::SelectAll),
-        (CONTROL, k) if k == 'V' as u16 => Some(Key::Paste),
-        (0, VK_DELETE) => Some(Key::Delete),
-        (0, VK_BACK) if !typing => {
-            let has_sel = with_session(|s| s.editor.selected_annotation.is_some()) == Some(true);
-            if has_sel { Some(Key::Delete) } else { None }
-        }
-        (SHIFT, VK_LEFT) | (SHIFT, VK_RIGHT) | (SHIFT, VK_UP) | (SHIFT, VK_DOWN) => {
-            let (dx, dy) = match hotkey.key {
-                VK_LEFT => (-10.0, 0.0),
-                VK_RIGHT => (10.0, 0.0),
-                VK_UP => (0.0, -10.0),
-                _ => (0.0, 10.0),
-            };
-            if let Some(action) = with_session(|s| s.editor.nudge(dx, dy)) {
-                perform(window, action);
-            }
-            return true;
-        }
-        (0, VK_LEFT) => Some(Key::Left),
-        (0, VK_RIGHT) => Some(Key::Right),
-        (0, VK_UP) => Some(Key::Up),
-        (0, VK_DOWN) => Some(Key::Down),
-        _ => None,
-    };
-    let action = if let Some(key) = fixed {
-        with_session(|s| s.editor.key(key))
-    } else {
-        // Đang gõ chữ thì chỉ nhận phím tắt có Ctrl hoặc Alt. Ctrl+Alt là AltGr, để gõ ký tự.
-        let chord = hotkey.modifiers & (CONTROL | ALT);
-        if typing && (chord == 0 || chord == (CONTROL | ALT)) {
-            return false;
-        }
-        with_session(|s| {
-            let command = s.editor.settings.command_for(hotkey).or_else(|| {
-                (hotkey == Hotkey::new(CONTROL | SHIFT, 'Z' as u16)).then_some(Command::Redo)
-            })?;
-            Some(s.editor.command(command))
-        })
-        .flatten()
-    };
-    let Some(action) = action else { return false };
-    perform(window, action);
-    true
-}
-
-fn character(window: HWND, unit: u16) {
-    let action = with_session(|s| {
-        if (0xD800..0xDC00).contains(&unit) {
-            s.pending_surrogate = Some(unit);
-            return Action::None;
-        }
-        let units: Vec<u16> = s.pending_surrogate.take().into_iter().chain(Some(unit)).collect();
-        let mut action = Action::None;
-        for c in char::decode_utf16(units).flatten() {
-            action = s.editor.character(c);
-        }
-        action
-    });
-    if let Some(action) = action {
-        perform(window, action);
-    }
-}
-
-unsafe extern "system" fn overlay_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe {
-        let action = match message {
-            WM_PAINT => {
-                paint_overlay(window);
-                return 0;
-            }
-            WM_ERASEBKGND => return 1,
-            WM_SETCURSOR => {
-                if update_cursor(window) {
-                    return 1;
-                }
-                return DefWindowProcW(window, message, wparam, lparam);
-            }
-            WM_LBUTTONDOWN => {
-                SetCapture(window);
-                with_session(|s| s.editor.mouse_down(point_from(lparam)))
-            }
-            WM_LBUTTONDBLCLK => with_session(|s| s.editor.double_click(point_from(lparam))),
-            WM_MOUSEMOVE => {
-                let shift = pressed(VK_SHIFT);
-                with_session(|s| s.editor.mouse_move(point_from(lparam), shift))
-            }
-            WM_LBUTTONUP => {
-                let action = with_session(|s| s.editor.mouse_up());
-                ReleaseCapture();
-                action
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam >> 16) as u16 as i16) as i32;
-                with_session(|s| s.editor.wheel(delta))
-            }
-            WM_RBUTTONUP => with_session(|s| s.editor.right_click()),
-            WM_CAPTURECHANGED => with_session(|s| {
-                if s.editor.is_dragging() { s.editor.mouse_up() } else { Action::None }
-            }),
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                if key_down(window, current_hotkey(wparam, lparam)) {
-                    return 0;
-                }
-                return DefWindowProcW(window, message, wparam, lparam);
-            }
-            WM_CHAR => {
-                character(window, wparam as u16);
-                return 0;
-            }
-            WM_CLOSE => Some(Action::Close),
-            _ => return DefWindowProcW(window, message, wparam, lparam),
-        };
-        if let Some(action) = action {
-            perform(window, action);
-        }
-        0
-    }
-}
-
-fn redraw(window: HWND) {
-    unsafe { InvalidateRect(window, null(), 0) };
-}
-
-fn export() -> Option<Pixmap> {
-    with_session(|s| with_app(|app| render::export(&s.editor, &s.background, &app.fonts.borrow())))??
-}
-
-fn local_time() -> SYSTEMTIME {
+pub(crate) fn local_time() -> SYSTEMTIME {
     unsafe {
         let mut now = zeroed();
         GetLocalTime(&mut now);
@@ -1242,24 +1046,17 @@ fn local_time() -> SYSTEMTIME {
 }
 
 fn file_name() -> String {
-    file_name_at(&local_time())
-}
-
-fn file_name_at(now: &SYSTEMTIME) -> String {
-    format!(
-        "anh-chup_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png",
-        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
-    )
+    let now = local_time();
+    library::media_filename(MediaKind::Image, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond)
 }
 
 /// Ghi vào thư mục con theo tháng trong thư mục lưu nhanh, không đè file trùng tên.
-fn save_to_folder(folder: &str, image: &Pixmap) -> Result<PathBuf, String> {
+pub(crate) fn save_to_folder(folder: &str, image: &Pixmap) -> Result<PathBuf, String> {
     let bytes = encode_png(image)?;
-    // Một lần đọc giờ cho cả tên thư mục và tên file, để không lệch nhau lúc giao tháng.
     let now = local_time();
     let folder = PathBuf::from(folder).join(library::month_folder(now.wYear, now.wMonth));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let name = file_name_at(&now);
+    let name = library::media_filename(MediaKind::Image, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
     let mut path = folder.join(&name);
     let mut number = 2;
     while path.exists() {
@@ -1270,76 +1067,45 @@ fn save_to_folder(folder: &str, image: &Pixmap) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn perform(window: HWND, action: Action) {
-    match action {
-        Action::None => {}
-        Action::Redraw => redraw(window),
-        Action::RedrawAndSyncClipboard => {
-            // Vẽ xong khung hình mới ngay để không cảm giác trễ khi cập nhật clipboard.
-            redraw(window);
-            unsafe { UpdateWindow(window) };
-            let Some(image) = export() else { return };
-            let owner = with_app(|a| a.main).unwrap_or(window);
-            if !unsafe { copy_to_clipboard_with_retries(owner, &image, 3, 15) } {
-                with_session(|s| s.editor.clipboard_synced = false);
-                redraw(window);
-            }
+pub(crate) fn save_png_bytes(path: &Path, image: &Pixmap) -> Result<(), String> {
+    let bytes = encode_png(image)?;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+pub(crate) fn unique_video_path() -> Result<PathBuf, String> {
+    let now = local_time();
+    let month = library::month_folder(now.wYear, now.wMonth);
+    let base = {
+        let configured = settings().save_folder;
+        if !configured.is_empty() {
+            PathBuf::from(configured)
+        } else if is_portable_mode() {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("Captures")))
+                .unwrap_or_else(|| PathBuf::from("."))
+        } else if let Some(profile) = std::env::var_os("USERPROFILE") {
+            PathBuf::from(profile).join("Videos").join("ChupNhanh")
+        } else {
+            PathBuf::from(".")
         }
-        Action::Close => end_session(),
-        Action::Copy => {
-            let Some(image) = export() else { return };
-            let owner = with_app(|a| a.main).unwrap_or(window);
-            if unsafe { copy_to_clipboard(owner, &image) } {
-                let s = settings();
-                end_session();
-                if s.save_on_copy
-                    && !s.save_folder.is_empty()
-                    && let Err(e) = save_to_folder(&s.save_folder, &image)
-                {
-                    message_box(null_mut(), &format!("Đã sao chép, nhưng không lưu được bản file: {e}"));
-                }
-            } else {
-                message_box(window, "Không sao chép được: clipboard đang bị app khác giữ. Thử lại.");
-                redraw(window);
-            }
-        }
-        Action::Save => {
-            let Some(image) = export() else { return };
-            redraw(window);
-            let folder = settings().save_folder;
-            if !folder.is_empty() {
-                match save_to_folder(&folder, &image) {
-                    Ok(path) => {
-                        end_session();
-                        notify("Đã lưu ảnh", &path.display().to_string());
-                    }
-                    Err(e) => message_box(window, &format!("Không lưu được vào {folder}: {e}")),
-                }
-                return;
-            }
-            // Hộp thoại chạy vòng thông điệp riêng, không được giữ mượn SESSION ở đây.
-            match unsafe { ask_path(window) } {
-                Some(path) => match encode_png(&image).and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string())) {
-                    Ok(()) => end_session(),
-                    Err(e) => message_box(window, &format!("Không lưu được file: {e}")),
-                },
-                None => redraw(window),
-            }
-        }
-        Action::Paste => {
-            if let Some(text) = unsafe { clipboard_text(window) } {
-                with_session(|s| s.editor.paste_text(&text));
-                redraw(window);
-            }
-        }
+    };
+    let folder = base.join(month);
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let name = library::media_filename(MediaKind::Video, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    let mut path = folder.join(&name);
+    let mut number = 2;
+    while path.exists() {
+        path = folder.join(name.replace(".mp4", &format!("_{number}.mp4")));
+        number += 1;
     }
+    Ok(path)
 }
 
 // ---------- Cửa sổ cài đặt ----------
 
 const SETTINGS_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
-/// Tỷ lệ vẽ cửa sổ cài đặt: theo DPI, nhưng thu lại nếu màn hình không đủ chỗ.
 unsafe fn settings_scale(dpi: u32, work: RECT) -> f32 {
     let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { AdjustWindowRectExForDpi(&mut frame, SETTINGS_STYLE, 0, 0, dpi) };
@@ -1348,7 +1114,6 @@ unsafe fn settings_scale(dpi: u32, work: RECT) -> f32 {
     (dpi as f32 / 96.0).min(room_w / panel::WIDTH).min(room_h / panel::HEIGHT).max(0.5)
 }
 
-/// Trả về (rộng, cao) phần bên trong và (rộng, cao) cả cửa sổ.
 unsafe fn settings_size(dpi: u32, scale: f32) -> (i32, i32, i32, i32) {
     let width = (panel::WIDTH * scale).round() as i32;
     let height = (panel::HEIGHT * scale).round() as i32;
@@ -1785,7 +1550,7 @@ fn open_settings() {
         PREFERENCES.with(|p| *p.borrow_mut() = Some(state));
         SendMessageW(window, WM_SETICON, ICON_SMALL as usize, icon as isize);
         SendMessageW(window, WM_SETICON, ICON_BIG as usize, icon as isize);
-        apply_window_theme(window, settings().theme.is_dark(sys_dark));
+        apply_window_theme(window, settings().theme.is_dark(sys_dark), settings().accent);
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
     }
@@ -1810,7 +1575,7 @@ fn sync_hotkeys() {
     }
 }
 
-/// Đọc lại ảnh đã lưu khi đang ở tab "Lưu ảnh".
+/// Đọc lại ảnh/video đã lưu khi đang ở tab "Lưu ảnh".
 fn refresh_library() {
     let folder = settings().save_folder;
     with_preferences(|p| {
@@ -1820,7 +1585,24 @@ fn refresh_library() {
     });
 }
 
-unsafe fn shell_open(owner: HWND, path: &str) {
+/// Đọc lại và vẽ lại tab "Lưu ảnh" nếu cửa sổ cài đặt đang mở (khi vừa lưu ảnh/video mới).
+pub(crate) fn refresh_library_if_open() {
+    let folder = settings().save_folder;
+    let redraw_win = with_preferences(|p| {
+        if p.panel.tab == Tab::Library {
+            p.panel.refresh_library(&folder);
+            Some(p.window)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(win) = redraw_win {
+        redraw(win);
+    }
+}
+
+pub(crate) unsafe fn shell_open(owner: HWND, path: &str) {
     unsafe {
         let result = ShellExecuteW(owner, wide("open").as_ptr(), wide(path).as_ptr(), null(), null(), SW_SHOWNORMAL);
         if result as usize <= 32 {
@@ -1829,14 +1611,18 @@ unsafe fn shell_open(owner: HWND, path: &str) {
     }
 }
 
-/// Chuột phải lên ảnh thu nhỏ: chép ảnh gốc vào clipboard.
-fn settings_copy_image(window: HWND, at: Point) {
-    let path = with_preferences(|p| {
+/// Chuột phải lên ảnh thu nhỏ: chép ảnh gốc vào clipboard; với video MP4 thì mở thư mục chứa file.
+fn settings_right_click_media(window: HWND, at: Point) {
+    let item = with_preferences(|p| {
         let point = Point { x: at.x / p.scale, y: at.y / p.scale };
-        SETTINGS.with(|s| p.panel.image_at(&s.borrow(), point))
+        SETTINGS.with(|s| p.panel.media_at(&s.borrow(), point))
     })
     .flatten();
-    let Some(path) = path else { return };
+    let Some((path, kind)) = item else { return };
+    if kind == MediaKind::Video {
+        reveal_in_explorer(&path);
+        return;
+    }
     let owner = with_app(|a| a.main).unwrap_or(window);
     let copied = library::load(&path).is_some_and(|image| unsafe { copy_to_clipboard(owner, &image) });
     let message = if copied { "Đã chép ảnh vào clipboard." } else { "Không chép được ảnh này." };
@@ -1849,16 +1635,17 @@ fn settings_changed(window: HWND) {
         with_preferences(|p| p.panel.message = format!("Không lưu được cấu hình: {e}"));
     }
     let sys_dark = system_dark_mode();
-    let dark = settings().theme.is_dark(sys_dark);
+    let s = settings();
+    let dark = s.theme.is_dark(sys_dark);
     with_preferences(|p| p.panel.system_dark = sys_dark);
-    unsafe { apply_window_theme(window, dark) };
+    unsafe { apply_window_theme(window, dark, s.accent) };
     update_tray_icon();
     refresh_library();
     redraw(window);
 }
 
 fn settings_click(window: HWND, at: Point) {
-    // Gỡ phím tắt cũ trước khi cấu hình đổi (ví dụ "Khôi phục mặc định" hoặc nút Win+Shift+S).
+    // Gỡ phím tắt cũ trước khi cấu hình đổi.
     HOOK_RECORD_WINDOW.set(null_mut());
     set_hotkeys(false);
     let request = with_preferences(|p| {
@@ -1871,11 +1658,16 @@ fn settings_click(window: HWND, at: Point) {
     });
     match request.unwrap_or(Request::None) {
         Request::None => {
-            // Đổi tab hoặc lật trang thư viện.
             refresh_library();
             redraw(window);
         }
-        Request::OpenFolder => unsafe { shell_open(window, &settings().save_folder) },
+        Request::OpenFolder => {
+            let s = settings();
+            let target = with_preferences(|p| p.panel.active_library_folder(&s))
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from(&s.save_folder));
+            unsafe { shell_open(window, &target.to_string_lossy()) };
+        }
         Request::OpenImage(path) => unsafe { shell_open(window, &path.to_string_lossy()) },
         Request::Changed => settings_changed(window),
         Request::PickColor(target) => {
@@ -1922,7 +1714,6 @@ fn settings_click(window: HWND, at: Point) {
     sync_hotkeys();
 }
 
-/// Trả về false nếu phím không được xử lý.
 fn settings_key(window: HWND, hotkey: Hotkey) -> bool {
     let recording = with_preferences(|p| p.panel.recording.is_some()) == Some(true);
     if !recording {
@@ -2017,15 +1808,13 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                     p.panel.release()
                 });
                 ReleaseCapture();
-                // Kéo thanh trượt chỉ lưu một lần lúc thả chuột.
                 if dragged == Some(true) {
                     settings_changed(window);
                 } else {
                     settings_click(window, point_from(lparam));
                 }
             }
-            WM_RBUTTONUP => settings_copy_image(window, point_from(lparam)),
-            // Quay lại cửa sổ thì cập nhật ảnh vừa chụp.
+            WM_RBUTTONUP => settings_right_click_media(window, point_from(lparam)),
             WM_ACTIVATE if (wparam & 0xFFFF) != 0 => {
                 refresh_library();
                 redraw(window);
@@ -2052,7 +1841,6 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
                     return DefWindowProcW(window, message, wparam, lparam);
                 }
             }
-            // Windows chỉ báo PrtSc lúc nhả phím.
             WM_KEYUP | WM_SYSKEYUP if wparam as u16 == VK_PRINT_SCREEN => {
                 settings_key(window, current_hotkey(wparam, lparam));
             }
@@ -2066,7 +1854,8 @@ unsafe extern "system" fn settings_procedure(window: HWND, message: u32, wparam:
             WM_SETTINGCHANGE => {
                 let sys_dark = system_dark_mode();
                 with_preferences(|p| p.panel.system_dark = sys_dark);
-                apply_window_theme(window, settings().theme.is_dark(sys_dark));
+                let s = settings();
+                apply_window_theme(window, s.theme.is_dark(sys_dark), s.accent);
                 redraw(window);
             }
             WM_DPICHANGED => {
@@ -2145,8 +1934,7 @@ fn autostart_command() -> Option<String> {
     Some(format!("\"{}\"", std::env::current_exe().ok()?.display()))
 }
 
-/// Bật khi mục khởi động trỏ đúng vào file exe đang chạy.
-fn autostart_enabled() -> bool {
+fn autostart_raw_value() -> Option<String> {
     let mut value = [0u16; 1024];
     let mut size = size_of::<[u16; 1024]>() as u32;
     let status = unsafe {
@@ -2160,7 +1948,24 @@ fn autostart_enabled() -> bool {
             &mut size,
         )
     };
-    status == ERROR_SUCCESS && Some(from_wide(&value)) == autostart_command()
+    (status == ERROR_SUCCESS).then(|| from_wide(&value))
+}
+
+/// Bật khi mục khởi động trỏ đúng vào file exe đang chạy.
+fn autostart_enabled() -> bool {
+    let Some(raw) = autostart_raw_value() else { return false };
+    Some(raw) == autostart_command()
+}
+
+/// Khi cập nhật/thay bản cũ, đồng bộ lại đường dẫn Registry nếu mục khởi động đã được bật trước đó.
+fn sync_autostart_path() {
+    if let (Some(existing), Some(current)) = (autostart_raw_value(), autostart_command())
+        && existing != current
+    {
+        unsafe {
+            let _ = set_autostart(true);
+        }
+    }
 }
 
 unsafe fn set_autostart(on: bool) -> bool {
@@ -2180,7 +1985,7 @@ unsafe fn set_autostart(on: bool) -> bool {
 
 // ---------- Clipboard và lưu file ----------
 
-fn encode_png(image: &Pixmap) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(image: &Pixmap) -> Result<Vec<u8>, String> {
     encode_png_with(image, false)
 }
 
@@ -2239,11 +2044,12 @@ unsafe fn open_clipboard(owner: HWND) -> bool {
 }
 
 /// Đặt cả CF_DIB (app cũ) và "PNG" (Chrome, Zalo, Office đời mới).
-unsafe fn copy_to_clipboard(owner: HWND, image: &Pixmap) -> bool {
+pub(crate) unsafe fn copy_to_clipboard(owner: HWND, image: &Pixmap) -> bool {
+    cancel_pending_auto_copy();
     unsafe { copy_to_clipboard_with_retries(owner, image, 10, 30) }
 }
 
-unsafe fn copy_to_clipboard_with_retries(owner: HWND, image: &Pixmap, retries: usize, delay_ms: u64) -> bool {
+pub(crate) unsafe fn copy_to_clipboard_with_retries(owner: HWND, image: &Pixmap, retries: usize, delay_ms: u64) -> bool {
     let (width, height) = (image.width() as i32, image.height() as i32);
     let header = bitmap_info(width, height).bmiHeader;
     let mut dib = unsafe {
@@ -2269,7 +2075,7 @@ unsafe fn copy_to_clipboard_with_retries(owner: HWND, image: &Pixmap, retries: u
     }
 }
 
-unsafe fn clipboard_text(owner: HWND) -> Option<String> {
+pub(crate) unsafe fn clipboard_text(owner: HWND) -> Option<String> {
     unsafe {
         if !open_clipboard(owner) {
             return None;
@@ -2290,18 +2096,20 @@ unsafe fn clipboard_text(owner: HWND) -> Option<String> {
     }
 }
 
-unsafe fn ask_path(owner: HWND) -> Option<PathBuf> {
+pub(crate) unsafe fn ask_path(owner: HWND, initial_dir: Option<&str>) -> Option<PathBuf> {
     unsafe {
         let mut file = [0u16; 1024];
         copy_into(&mut file, &file_name());
         let filter = wide("Ảnh PNG (*.png)\0*.png\0");
         let extension = wide("png");
+        let dir_w = initial_dir.filter(|d| !d.is_empty() && Path::new(d).is_dir()).map(wide);
         let mut dialog: OPENFILENAMEW = zeroed();
         dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = owner;
         dialog.lpstrFilter = filter.as_ptr();
         dialog.lpstrFile = file.as_mut_ptr();
         dialog.nMaxFile = file.len() as u32;
+        dialog.lpstrInitialDir = dir_w.as_ref().map_or(null(), |v| v.as_ptr());
         dialog.lpstrDefExt = extension.as_ptr();
         dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
         if GetSaveFileNameW(&mut dialog) == 0 {
