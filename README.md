@@ -1,49 +1,101 @@
 # Chụp Nhanh
 
-App chụp màn hình, chụp cuộn & quay video cho Windows, viết bằng Rust (Win32 + tiny-skia). Phiên bản **0.10.0**.
+**Chụp ảnh, chú thích, ghim lên màn hình, chụp cuộn trang dài và quay video MP4 60fps — tất cả gói gọn trong đúng 1 file `.exe` nặng ~1,5 MB.**
 
-Mã nguồn & phát hành: https://github.com/khoadev99/ChupNhanh
+Không cài đặt. Không Electron. Không cần FFmpeg. Mở là chạy, thả chuột là ảnh đã nằm sẵn trong clipboard.
 
-## Sửa lỗi & tối ưu ở 0.10.0
-- **Sửa lỗi clipboard & đa màn hình**: chống race condition khi `auto_copy` chạy nền nén PNG song song với `Enter`/`Ctrl+C`; định vị thanh điều khiển chụp cuộn/quay video đúng trên màn hình phụ toạ độ âm (`SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`); bổ sung xử lý `WM_CAPTURECHANGED` cho ảnh ghim, thanh quay và lớp phủ vẽ.
-- **Sửa lỗi chụp cuộn**: ẩn thanh trạng thái và 4 viền khỏi ảnh chụp (`WDA_EXCLUDEFROMCAPTURE`); chỉ chốt header/footer cố định khi phát hiện dịch chuyển cuộn thật và bảo toàn footer khi chạm trần chiều cao hoặc mất dấu.
-- **Sửa lỗi quay video & WASAPI**: đồng bộ danh sách kiểu vẽ trực tiếp (`live_tool_styles`), nối kiểu `Kích thước` cho mũi tên, chốt chữ đang gõ & reset kiểu khi đổi công cụ, xoá chữ đang gõ khi bấm *Xoá tất cả*; xoá tệp `.mp4` hỏng / 0 khung hình khi lỗi hoặc dừng ngay; kiểm tra `channels == 0` / `src_rate == 0` trong WASAPI và nạp font trước khi gắn mouse hook.
-- **Tối ưu RAM & hiệu năng**: kính lúp video (`Ctrl`) chỉ copy vùng nhỏ quanh con trỏ thay vì cả khung hình; tái sử dụng `Pixmap` + `DibSurface` cho lớp phủ vẽ khi quay; ảnh ghim chỉ cấp phát bộ đệm nhỏ cho nút `×` và nhãn `%`; chỉ đăng ký `TrackMouseEvent` khi chuột mới đi vào ảnh ghim.
-- **Dọn mã & tách module**: gộp `round_corners` về `paint.rs`, dùng chung `DibSurface` & `upload_layered_pixmap`, xoá mã chết (`Panel::image_at`, `render::tooltip_box`, `library::list`, `RecordState::Stopped`, `double_click_ms`), tách `src/win/updater.rs` và `src/win/media.rs`, bổ sung unit test cho `scroll`, `video`, `update`, `settings`.
+[![Tải bản mới nhất](https://img.shields.io/github/v/release/khoadev99/ChupNhanh?label=T%E1%BA%A3i%20ChupNhanh.exe&style=for-the-badge&color=e11d74)](https://github.com/khoadev99/ChupNhanh/releases/latest)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078d4?style=for-the-badge)
+![Rust Win32](https://img.shields.io/badge/Rust-Win32%20%2B%20tiny--skia-1f2328?style=for-the-badge)
 
-## Tính năng mới ở 0.9.0
-- **Hiệu năng & dung lượng**: chụp màn hình + làm mờ nền 1 lượt (SWAR), `DIBSection` bền vững chỉ `BitBlt` đúng vùng thay đổi (`RenderCache`), `auto_copy` chạy nền bất đồng bộ (gom thao tác 100ms), tối ưu kích thước binary (`opt-level = "s"`, `panic = "abort"`).
-- **Chú thích & UX chụp ảnh**:
-  - Giữ **`Ctrl`** để bật **kính lúp 15×15 pixel** (mã màu HEX, toạ độ), **làm chậm chuột 0.25×** khi kéo vùng chọn và **`Ctrl+Mũi tên`** nhích trỏ từng 1px.
-  - **Viền chữ thông minh** (smart halo tự bật khi tương phản chữ/nền < 3.5:1), đường thẳng/khung **pixel-snapped** sắc nét.
-  - **Mũi tên kèm chữ (`ArrowText`)** và **Khung kèm chữ (`RectText`)** (`Esc` giữ lại hình rỗng).
-  - **`Ctrl+Kéo`** để nhân bản nhanh hình chú thích (kết hợp `Shift` khoá trục).
-  - Đặt con trỏ chữ & kéo bôi đen bằng chuột, nhấp đúp chọn từ, hỗ trợ gõ **Telex IME** động qua `imm32.dll` (song song Unikey).
-  - Thanh công cụ gọn 30px (ẩn bảng màu khi ở chế độ che đen `Pixelate`), bấm lại phím chụp khi chưa khoanh/vẽ để chụp khung mới.
-  - Tuỳ chọn **Luôn hỏi nơi lưu**, tự đồng bộ đường dẫn khởi động cùng Windows khi cập nhật, báo lỗi rõ khi thư mục Portable chỉ đọc.
-- **Thông báo kiểu Windows Snip & Sketch**: chụp ảnh, chụp cuộn hoặc quay video xong sẽ hiện thẻ thông báo nổi (không cướp focus, ẩn khỏi ảnh chụp/video qua `WDA_EXCLUDEFROMCAPTURE`) kèm ảnh xem trước, dung lượng, tạm dừng tự ẩn khi rê chuột và 2 nút hành động nhanh (*Mở ảnh/Phát video/Lưu ảnh…* và *Mở thư mục/Ghim ảnh*).
-- **Đặt tên tệp gọn gàng**: ảnh dùng `img_YYYYMMDD_HHmmss.png`, video dùng `video_YYYYMMDD_HHmmss.mp4`.
-- **Giao diện tinh chỉnh & dễ đọc**: nền Light/Dark ngả nhẹ theo màu chủ đạo (tránh đen/trắng thuần), cỡ chữ tăng `+1px` toàn app, tab **Công cụ** thiết kế lại gọn gàng (loại bỏ khoảng trống lớn khi dùng màu chung, viền nhẹ hơn, icon sắc nét, ô xem trước bo góc đồng bộ nền).
-- **Ghim ảnh nổi (`Ctrl+P`)**: nhiều cửa sổ topmost độc lập, kéo thả, cuộn zoom `0.25×..=4.0×`, `Ctrl+Cuộn` chỉnh độ mờ `20%..=100%`, nút `×` khi di chuột, nhấp đúp/`Esc` đóng, menu chuột phải & mục *Đóng tất cả ảnh ghim (N)* ở khay.
-- **Chụp cuộn trang dài (`Ctrl+D`)**: tự động lọc header/footer đứng yên (sticky), 4 viền mảnh xuyên chuột, thanh trạng thái trực tiếp (cảnh báo cam khi cuộn quá nhanh), giới hạn an toàn 32.768 px.
-- **Quay video MP4 H.264/AAC (`Ctrl+R`)**: dùng Media Foundation & WASAPI động (30/60 fps, âm thanh hệ thống + mic, luôn giữ luồng tiếng đồng bộ), **`Alt+P`** tạm dừng/tiếp tục (không tính khoảng dừng vào timeline), vẽ/làm mờ trực tiếp lên lớp phủ `WDA_EXCLUDEFROMCAPTURE`, 6 hiệu ứng chuột + con trỏ to 6 màu tự khôi phục `SPI_SETCURSORS`, chốt file an toàn khi Windows Sleep (`PBT_APMSUSPEND`).
+---
 
-## Tính năng nổi bật từ 0.8.0 & trước đó
-- **Tab Lưu ảnh theo thư mục tháng/năm**: mặc định hiển thị các thư mục tháng (`Tháng 01/2027`...) kèm số ảnh/video và tổng dung lượng; bấm vào thư mục để xem tệp bên trong (kèm dung lượng từng tệp và nút *← Quay lại*), bấm để mở, chuột phải để chép ảnh (hoặc mở thư mục chứa video).
-- **Cài đặt dễ nhìn hơn**: chữ lớn hơn, thanh trượt kèm xem trước, hình minh hoạ cho từng kiểu vẽ, bảng màu 2–12 màu.
-- **Chụp 1 cửa sổ bằng 1 click**, **Chọn/dời/xoay/xoá hình đã vẽ** (`V`), **Mũi tên kích thước**, **Tự kiểm tra & cập nhật qua WinHTTP**, ưu tiên `Win+Shift+S`, **Dark Mode** đồng bộ Windows 10/11, **Chế độ Portable** (`settings.txt` hoặc `portable.txt` cạnh file exe).
+## Vì sao lại viết thêm một app chụp màn hình?
 
-## Dùng
-- Chạy `ChupNhanh.exe`: app nằm ở khay hệ thống. Bấm biểu tượng (hoặc mở lại từ taskbar) để mở **Cài đặt**.
-- Bấm **`Win+Shift+S`**, **`PrtSc`**, nút **Chụp ngay**, hoặc chuột phải ở khay > *Chụp màn hình* / *Chụp sau 3 giây*.
-- Rê chuột nhấp vào một cửa sổ để chụp nhanh cửa sổ đó, hoặc kéo để chọn vùng, hoặc `Ctrl+A` chọn cả màn hình.
-- Phím tắt khi đang chụp: `Enter`/`Ctrl+C` chép & đóng · `Ctrl+Enter` chép ngay khi đang gõ · `Ctrl+S` lưu PNG · **`Ctrl+P` ghim ảnh nổi** · **`Ctrl+D` chụp cuộn** · **`Ctrl+R` quay video MP4** (**`Alt+P`** tạm dừng/tiếp tục khi đang quay) · giữ `Ctrl` kính lúp & làm chậm chuột · `Ctrl+Kéo` nhân bản hình · `Ctrl+Z`/`Ctrl+Y` hoàn tác/làm lại · `Delete` xoá hình đang chọn · Mũi tên dịch 1px (`Shift`: 10px) · Lăn chuột đổi độ dày/cỡ chữ · `Esc`/chuột phải đóng.
-- Phím công cụ (đổi được, bấm lặp để đổi kiểu): `V` chọn/di chuyển, `P` bút, `L` đường thẳng, `A` mũi tên (có *Kích thước* & *Kèm chữ*), `R` chữ nhật (có *Kèm chữ*), `O` ellipse, `M` đánh dấu, `T` chữ, `N` đánh số, `B` làm mờ.
-- Cấu hình nằm ở `%APPDATA%\ChupNhanh\settings.txt` (hoặc ngay cạnh `ChupNhanh.exe` nếu có file `settings.txt` / `portable.txt`). Video mặc định lưu ở thư mục lưu nhanh (hoặc `Captures\` khi Portable, hoặc `%USERPROFILE%\Videos\ChupNhanh`).
+- **Snipping Tool của Windows** mở hơi trễ, thiếu đồ chơi chú thích, không chụp cuộn, không ghim ảnh nổi.
+- **Nhiều app nhiều tính năng hơn** thì nặng vài chục tới hàng trăm MB, bắt cài bộ cài đặt hoặc đòi tải thêm FFmpeg mới quay được video.
+- **Chụp Nhanh** viết thuần Rust + Win32 + `tiny-skia` (chỉ 5 thư viện phụ thuộc): bật `Win+Shift+S` là đóng băng màn hình tức thì, **thả chuột là ảnh tự vào clipboard** — bấm `Ctrl+V` dán ngay, khỏi bấm thêm nút Copy.
 
-## Build
+---
+
+## Làm được gì?
+
+### 1. Chụp & Chú thích gọn tay
+- **1 click chụp trọn cửa sổ**, kéo chọn vùng tự do, hoặc `Ctrl+A` chụp cả màn hình.
+- **Tự động sao chép chạy nền**: vừa khoanh xong hoặc vừa sửa nét vẽ là clipboard tự cập nhật; lỡ bấm `Esc` thoát luôn cũng vẫn hiện thông báo vì ảnh đã sẵn để dán.
+- **Giữ `Ctrl` để soi từng pixel**: kính lúp 15×15 hiện mã màu HEX, toạ độ và tự làm chậm chuột 0.25× khi cần cắt sát mép.
+- **Bộ 10 công cụ vẽ sắc nét**: mũi tên (có *Kích thước* tự đo pixel & *Kèm chữ*), khung chữ nhật (có *Kèm chữ*), bút, đánh dấu, đánh số tự tăng, làm mờ/che đen thông tin nhạy cảm, chọn/xoay/nhân bản hình (`Ctrl+Kéo`).
+- **Gõ tiếng Việt tự nhiên**: hỗ trợ cả Unikey lẫn Telex IME trực tiếp, tự bật viền chữ tương phản (smart halo) khi nền trùng màu chữ.
+- **Thông báo kiểu Windows Snip & Sketch**: hiện ảnh xem trước, dung lượng cùng nút mở/lưu/ghim nhanh, không cướp focus và không bao giờ lọt vào ảnh chụp hay video.
+
+### 2. Ghim ảnh nổi (`Ctrl+P`)
+- Biến vùng vừa chụp thành cửa sổ nổi luôn nằm trên cùng để vừa nhìn vừa làm việc (hỗ trợ ghim nhiều ảnh cùng lúc).
+- Cuộn chuột để phóng to/thu nhỏ (`0.25×` – `4×`), giữ `Ctrl+Cuộn` để chỉnh độ mờ (`20%` – `100%`), nhấp đúp hoặc bấm `Esc` để đóng.
+
+### 3. Chụp cuộn trang dài (`Ctrl+D`)
+- Kéo chọn vùng trình duyệt/tài liệu rồi cuộn xuống: app tự ghép liền mạch (tối đa `32.768 px`) và tự lọc bỏ thanh header/footer đứng yên để không bị lặp.
+
+### 4. Quay video MP4 không cần FFmpeg (`Ctrl+R`)
+- Xuất thẳng **MP4 (H.264 + AAC)** ở **30 / 60 fps** bằng Media Foundation & WASAPI có sẵn trong Windows, thu đồng thời **âm thanh hệ thống + micro**.
+- **Vẽ & che mờ trực tiếp trong lúc đang quay**, tạm dừng/tiếp tục bằng `Alt+P`, hỗ trợ 6 hiệu ứng chuột + con trỏ to 6 màu (tự khôi phục con trỏ gốc khi dừng).
+
+### 5. Quản lý gọn & Portable
+- **Thư viện ảnh/video theo tháng/năm** ngay trong Cài đặt (`img_YYYYMMDD_HHmmss.png`, `video_YYYYMMDD_HHmmss.mp4`), hiển thị sẵn số tệp và tổng dung lượng từng thư mục.
+- **Đồng bộ Dark / Light Mode** theo Windows 10/11, hỗ trợ đa màn hình (kể cả màn hình phụ đặt trái/trên có toạ độ âm).
+- **Chế độ Portable**: chỉ cần đặt file trống `portable.txt` (hoặc `settings.txt`) cạnh `ChupNhanh.exe` để mang đi trên USB.
+- **Tự kiểm tra & cập nhật** thẳng từ GitHub Releases ngay trong ứng dụng.
+
+---
+
+## Dùng ngay trong 10 giây
+
+1. Tải `ChupNhanh.exe` tại [**Releases**](https://github.com/khoadev99/ChupNhanh/releases/latest).
+2. Chạy thẳng — app nằm gọn ở khay hệ thống (bấm vào biểu tượng để mở **Cài đặt**).
+3. Nhấn **`Win+Shift+S`** hoặc **`PrtSc`** để bắt đầu chụp.
+
+---
+
+## Phím tắt hay dùng
+
+| Thao tác | Phím tắt |
+|---|---|
+| Chụp màn hình | `Win+Shift+S` hoặc `PrtSc` |
+| Chép & đóng (cả khi đang gõ chữ) | `Enter` / `Ctrl+C` (`Ctrl+Enter`) |
+| Lưu ảnh PNG | `Ctrl+S` |
+| Ghim ảnh nổi lên trên cùng | `Ctrl+P` |
+| Chụp cuộn trang dài | `Ctrl+D` |
+| Quay video MP4 / Tạm dừng quay | `Ctrl+R` / `Alt+P` |
+| Kính lúp HEX & làm chậm chuột 0.25× | Giữ `Ctrl` |
+| Chọn cả màn hình | `Ctrl+A` |
+| Nhân bản chú thích (khoá trục) | `Ctrl+Kéo` (+ `Shift`) |
+| Dịch vùng chọn 1px / 10px | Phím mũi tên / `Shift+Mũi tên` |
+| Đổi độ dày nét / cỡ chữ | Lăn chuột |
+| Hoàn tác / Làm lại / Xoá hình chọn | `Ctrl+Z` / `Ctrl+Y` / `Delete` |
+| Đóng phiên chụp | `Esc` hoặc chuột phải |
+
+**Phím công cụ** *(đổi được trong Cài đặt, bấm lặp để chuyển kiểu)*: `V` di chuyển · `P` bút · `L` đường thẳng · `A` mũi tên · `R` chữ nhật · `O` ellipse · `M` đánh dấu · `T` chữ · `N` đánh số · `B` làm mờ/che đen.
+
+---
+
+## Cấu hình & Thư mục lưu
+
+- **Cài đặt:** `%APPDATA%\ChupNhanh\settings.txt` *(hoặc ngay cạnh `ChupNhanh.exe` khi dùng Portable)*.
+- **Ảnh & Video:** lưu trong thư mục bạn chọn (chia tự động theo thư mục tháng `YYYY-MM`). Nếu chưa đặt thư mục lưu nhanh, video mặc định vào `%USERPROFILE%\Videos\ChupNhanh` *(hoặc `Captures\` khi Portable)*.
+
+---
+
+## Build từ mã nguồn
+
 ```sh
-rustup target add x86_64-pc-windows-gnu      # build chéo từ Linux (cần mingw-w64)
+# Trên Windows
+cargo build --release
+
+# Build chéo từ Linux (cần mingw-w64)
+rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
+
+# Chạy unit test phần lõi
+cargo test
 ```
-Trên Windows: `cargo build --release`. Kiểm thử phần lõi: `cargo test`.
+
+Xem chi tiết thay đổi qua từng phiên bản tại [**GitHub Releases**](https://github.com/khoadev99/ChupNhanh/releases).
