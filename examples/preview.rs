@@ -11,6 +11,24 @@ use chupnhanh::toast::{OUTER_HEIGHT, OUTER_WIDTH, ToastHit, ToastKind, ToastMode
 use chupnhanh::update::{ReleaseInfo, UpdateState};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
+const DEMO_ACCENT: (u8, u8, u8) = (4, 120, 87); // #047857
+
+fn demo_settings(theme: Theme) -> Settings {
+    let mut s = Settings {
+        theme,
+        accent: DEMO_ACCENT,
+        common_color: DEMO_ACCENT,
+        ..Settings::default()
+    };
+    s.palette[0] = DEMO_ACCENT;
+    for t in &mut s.tools {
+        if t.color == DEFAULT_MAGENTA {
+            t.color = DEMO_ACCENT;
+        }
+    }
+    s
+}
+
 fn font(name: &str) -> FontVec {
     FontVec::try_from_vec(std::fs::read(format!("/usr/share/fonts/truetype/dejavu/{name}")).unwrap()).unwrap()
 }
@@ -60,7 +78,7 @@ fn render_magnifier(prefix: &str, fonts: &Fonts) {
 fn render_overlay(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
     let bg = make_bg(theme, fonts);
     let p = |x, y| Point { x, y };
-    let settings = Settings { theme, ..Settings::default() };
+    let settings = demo_settings(theme);
     let mut e = Editor::with_settings(960.0, 540.0, Vec::new(), settings);
     let drag = |e: &mut Editor, a, b| {
         e.mouse_down(a);
@@ -137,11 +155,10 @@ fn render_overlay(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
 
 fn render_tabs(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
     let settings = Settings {
-        theme,
         save_folder: "C:\\Users\\Ban\\Pictures\\Chup".into(),
         remember_selection: true,
         ask_save_location: false,
-        ..Settings::default()
+        ..demo_settings(theme)
     };
     let mut panel = Panel::new(true);
     for (i, tab) in [Tab::Tools, Tab::Appearance, Tab::Shortcuts, Tab::General].into_iter().enumerate() {
@@ -161,7 +178,7 @@ fn render_tabs(prefix: &str, suffix: &str, theme: Theme, fonts: &Fonts) {
     panel.message.clear();
     let shared_settings = Settings {
         separate_tool_colors: false,
-        accent: if theme == Theme::Dark { (13, 148, 136) } else { DEFAULT_MAGENTA },
+        accent: DEMO_ACCENT,
         ..settings.clone()
     };
     let mut shared_img = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
@@ -216,7 +233,7 @@ fn render_toasts(prefix: &str, fonts: &Fonts) {
     let mut thumb = Pixmap::new(320, 180).unwrap();
     thumb.fill(paint::color(236, 240, 248, 255));
     paint::fill_area(&mut thumb, Area { left: 0.0, top: 0.0, right: 320.0, bottom: 28.0 }, paint::color(38, 44, 58, 255));
-    paint::fill_area(&mut thumb, Area { left: 16.0, top: 44.0, right: 220.0, bottom: 64.0 }, paint::color(217, 22, 152, 220));
+    paint::fill_area(&mut thumb, Area { left: 16.0, top: 44.0, right: 220.0, bottom: 64.0 }, paint::color(4, 120, 87, 220));
     for i in 0..4 {
         let y = 78.0 + i as f32 * 22.0;
         paint::fill_area(&mut thumb, Area { left: 16.0, top: y, right: 290.0 - (i % 2) as f32 * 60.0, bottom: y + 10.0 }, paint::color(140, 152, 178, 255));
@@ -226,7 +243,7 @@ fn render_toasts(prefix: &str, fonts: &Fonts) {
         (
             "toast.image.dark",
             true,
-            DEFAULT_MAGENTA,
+            DEMO_ACCENT,
             ToastKind::ImageCopied { width: 1280, height: 720, saved_path: None, size: None },
             Some(ToastHit::Primary),
             (32, 36, 48),
@@ -234,7 +251,7 @@ fn render_toasts(prefix: &str, fonts: &Fonts) {
         (
             "toast.image.light",
             false,
-            DEFAULT_MAGENTA,
+            DEMO_ACCENT,
             ToastKind::ImageSaved {
                 width: 1280,
                 height: 720,
